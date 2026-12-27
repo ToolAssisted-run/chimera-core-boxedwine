@@ -114,7 +114,7 @@ extra_objs = []
 mesa_inc = []
 
 if mesa_dir != ''
-  cpp_flags += ['-DBOXEDWINE_OPENGL_OSMESA=1', '-DCHIMERA_STATIC_OSMESA=1']
+  cpp_flags += ['-DBOXEDWINE_OPENGL_OSMESA=1', '-DCHIMERA_STATIC_OSMESA=1', '-I' + (mesa_dir / 'include')]
   bw_cpp_list += [
     meson.project_source_root() / bw / 'source/opengl/glcommon.cpp',
     meson.project_source_root() / bw / 'source/opengl/glext.cpp',
@@ -126,7 +126,6 @@ if mesa_dir != ''
     meson.project_source_root() / bw / 'source/opengl/glMarshalVertex.cpp',
     meson.project_source_root() / bw / 'source/opengl/osmesa/osmesa.cpp',
   ]
-  mesa_inc = include_directories(mesa_dir / 'include')
 endif
 
 core_lib = static_library('boxedwine-core',
@@ -134,7 +133,7 @@ core_lib = static_library('boxedwine-core',
   files(soft_list),
   files(bw_cpp_list),
   files('waterbox/chimera-platform.cpp', 'waterbox/cinterface.cpp'),
-  include_directories: [inc_dirs] + mesa_inc,
+  include_directories: inc_dirs,
   c_args: c_flags,
   cpp_args: cpp_flags,
 )
@@ -142,7 +141,7 @@ core_lib = static_library('boxedwine-core',
 if is_guest
   mbc = mb_dir / 'build/meson-cpp'
   sr = mbc / 'guest-sysroot'
-  guest_inc = include_directories(mb_dir / 'source/guest/include', mb_dir / 'extern/emulibc')
+  guest_cpp_flags = cpp_flags + ['-I' + (mb_dir / 'source/guest/include'), '-I' + (mb_dir / 'extern/emulibc')]
 
   exports = [
     'Init', 'GetLoadError', 'SetButton', 'SetAxis', 'SetRenderingEnabled',
@@ -175,8 +174,8 @@ if is_guest
 
   executable('core.wbx',
     files('waterbox/guest-syscalls.cpp'),
-    include_directories: [inc_dirs, guest_inc] + mesa_inc,
-    cpp_args: cpp_flags,
+    include_directories: inc_dirs,
+    cpp_args: guest_cpp_flags,
     link_with: [core_lib],
     link_args: link_args,
   )
@@ -191,9 +190,9 @@ else
     mblib = mb_dir / 'build/meson-linux/source/host'
     executable('run-wbx',
       files('waterbox/run-wbx.c'),
-      include_directories: include_directories(mb_dir / 'source/host'),
-      c_args: ['-O2', '-Wall'],
-      link_args: [mblib / 'libminiboxhost.so', '-Wl,-rpath,' + mblib, '-ldl'],
+      c_args: ['-O2', '-Wall', '-I' + (mb_dir / 'source/host')],
+      link_args: [mblib / 'libminiboxhost.so', '-ldl'],
+      build_rpath: mblib,
     )
   endif
 endif
