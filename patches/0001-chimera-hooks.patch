@@ -1,0 +1,405 @@
+diff --git a/include/platformBoxedwine.h b/include/platformBoxedwine.h
+index 7750c302..58025f3e 100644
+--- a/include/platformBoxedwine.h
++++ b/include/platformBoxedwine.h
+@@ -173,6 +173,15 @@ public:
+     static int mkdir(const char* path);
+     static int rmdir(const char* path);
+     static int utime(const char* path, Utimbuf* times);
++#ifdef CHIMERA_CORE
++    static S64 readFd(int fd, void* buf, size_t len);
++    static S64 writeFd(int fd, const void* buf, size_t len);
++    static S64 pwriteFd(int fd, const void* buf, size_t len, S64 offset);
++    static S64 seekFd(int fd, S64 offset, int whence);
++    static int truncateFd(int fd, S64 len);
++    static int closeFd(int fd);
++    static int allocateFd(int fd, U64 offset, U64 len);
++#endif
+ 
+     class ListNodeResult {
+     public:
+@@ -229,6 +238,10 @@ private:
+     static U64 getSystemTimeAsMicroSeconds();
+     inline static std::chrono::steady_clock::time_point microCounterStart;
+ 
++#ifdef CHIMERA_CORE
++    static void startMicroCounter();
++    static U64 getMicroCounter();
++#else
+     static void startMicroCounter() {
+         microCounterStart = std::chrono::steady_clock::now();
+     }
+@@ -237,6 +250,7 @@ private:
+         const auto elapsed = std::chrono::steady_clock::now() - microCounterStart;
+         return std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+     }
++#endif
+ };
+ 
+ #include <string.h>
+diff --git a/source/io/fs.cpp b/source/io/fs.cpp
+index dd527d1b..0171eade 100644
+--- a/source/io/fs.cpp
++++ b/source/io/fs.cpp
+@@ -549,8 +549,13 @@ void Fs::splitPath(const BString& path, std::vector<BString>& parts) {
+ U32 Fs::readNativeFile(const BString& nativePath, U8* buffer, U32 bufferLen) {
+     int f = Platform::open(nativePath.c_str(), O_RDONLY | O_BINARY);
+     if (f>=0) {
++#ifdef CHIMERA_CORE
++        U32 result = (U32)Platform::readFd(f, buffer, bufferLen);
++        Platform::closeFd(f);
++#else
+         U32 result = (U32)::read(f, buffer, bufferLen);
+         ::close(f);
++#endif
+         return result;
+     }
+     return 0;
+diff --git a/source/io/fsfileopennode.cpp b/source/io/fsfileopennode.cpp
+index 9ca7ddfb..3f79a15d 100644
+--- a/source/io/fsfileopennode.cpp
++++ b/source/io/fsfileopennode.cpp
+@@ -35,10 +35,17 @@ FsFileOpenNode::~FsFileOpenNode() {
+ }
+ 
+ S64 FsFileOpenNode::length() {
++#ifdef CHIMERA_CORE
++    S64 currentPos = Platform::seekFd(this->handle, 0, SEEK_CUR);
++    S64 size = Platform::seekFd(this->handle, 0, SEEK_END);
++    Platform::seekFd(this->handle, currentPos, SEEK_SET);
++    return size;
++#else
+     S64 currentPos = lseek64(this->handle, 0, SEEK_CUR);
+     S64 size = lseek64(this->handle, 0, SEEK_END);
+     lseek64(this->handle, currentPos, SEEK_SET);
+     return size;
++#endif
+ }
+ 
+ bool FsFileOpenNode::setLength(S64 len) {
+@@ -75,8 +82,12 @@ bool FsFileOpenNode::setLength(S64 len) {
+     }
+     this->fileNode->clearModifiedTimeOverride();
+     return true;
++#else
++#ifdef CHIMERA_CORE
++    bool result = Platform::truncateFd(this->handle, len) == 0;
+ #else
+     bool result = ftruncate(this->handle, (off_t)len) == 0;
++#endif
+     if (result) {
+         this->fileNode->clearModifiedTimeOverride();
+     }
+@@ -85,20 +96,37 @@ bool FsFileOpenNode::setLength(S64 len) {
+ }
+ 
+ S64 FsFileOpenNode::getFilePointer() {
++#ifdef CHIMERA_CORE
++    return Platform::seekFd(this->handle, 0, SEEK_CUR);
++#else
+     return lseek64(this->handle, 0, SEEK_CUR);
++#endif
+ }
+ 
+ S64 FsFileOpenNode::seek(S64 pos) {
++#ifdef CHIMERA_CORE
++    return Platform::seekFd(this->handle, pos, SEEK_SET);
++#else
+     return lseek64(this->handle, pos, SEEK_SET);
++#endif
+ }
+ 
+ void FsFileOpenNode::close() {
++#ifdef CHIMERA_CORE
++    if (this->positionedWriteHandle != 0xFFFFFFFF) {
++        Platform::closeFd(this->positionedWriteHandle);
++        this->positionedWriteHandle = 0xFFFFFFFF;
++    }
++    if (this->handle!=0xFFFFFFFF)
++        Platform::closeFd(this->handle);
++#else
+     if (this->positionedWriteHandle != 0xFFFFFFFF) {
+         ::close(this->positionedWriteHandle);
+         this->positionedWriteHandle = 0xFFFFFFFF;
+     }
+     if (this->handle!=0xFFFFFFFF)
+         ::close(this->handle);
++#endif
+     this->handle = 0xFFFFFFFF;
+ }
+ 
+@@ -126,7 +154,7 @@ void FsFileOpenNode::reopen() {
+ }
+ 
+ void FsFileOpenNode::openPositionedWriteHandle() {
+-#if defined(__linux__) && !defined(__EMSCRIPTEN__)
++#if defined(__linux__) && !defined(__EMSCRIPTEN__) && !defined(CHIMERA_CORE)
+     if (this->handle == 0xFFFFFFFF || this->positionedWriteHandle != 0xFFFFFFFF ||
+         !(this->flags & K_O_APPEND) || (this->flags & K_O_ACCMODE) == K_O_RDONLY) {
+         return;
+@@ -171,11 +199,19 @@ bool FsFileOpenNode::canMap() {
+ }
+ 
+ U32 FsFileOpenNode::readNative(U8* buffer, U32 len) {
++#ifdef CHIMERA_CORE
++    return (U32)Platform::readFd(this->handle, buffer, len);
++#else
+     return (U32)::read(this->handle, buffer, len);
++#endif
+ }
+ 
+ U32 FsFileOpenNode::writeNative(U8* buffer, U32 len) {
++#ifdef CHIMERA_CORE
++    U32 result = (U32)Platform::writeFd(this->handle, buffer, len);
++#else
+     U32 result = (U32)::write(this->handle, buffer, len);
++#endif
+     if ((S32)result > 0) {
+         this->fileNode->clearModifiedTimeOverride();
+     }
+@@ -183,7 +219,10 @@ U32 FsFileOpenNode::writeNative(U8* buffer, U32 len) {
+ }
+ 
+ U32 FsFileOpenNode::allocate(U64 offset, U64 len) {
+-#if defined(__linux__) && !defined(__EMSCRIPTEN__)
++#ifdef CHIMERA_CORE
++    int res = Platform::allocateFd(this->handle, offset, len);
++    return res ? -translateErr(res) : 0;
++#elif defined(__linux__) && !defined(__EMSCRIPTEN__)
+     if (offset > (U64)std::numeric_limits<off_t>::max() ||
+         len > (U64)std::numeric_limits<off_t>::max() - offset) {
+         return -K_EFBIG;
+@@ -199,7 +238,7 @@ bool FsFileOpenNode::canWriteNativeAt() {
+     if (!FsOpenNode::canWriteNativeAt()) {
+         return false;
+     }
+-#if defined(__linux__) && !defined(__EMSCRIPTEN__)
++#if defined(__linux__) && !defined(__EMSCRIPTEN__) && !defined(CHIMERA_CORE)
+     if ((this->flags & K_O_APPEND) && (this->flags & K_O_ACCMODE) != K_O_RDONLY) {
+         return this->positionedWriteHandle != 0xFFFFFFFF;
+     }
+@@ -252,7 +291,14 @@ FsWriteResult FsFileOpenNode::writeNativeAt(U8* buffer, U64 offset, U32 len) {
+         result.error = -K_EFBIG;
+         return result;
+     }
+-#if defined(__linux__) && !defined(__EMSCRIPTEN__)
++#ifdef CHIMERA_CORE
++    S64 written = Platform::pwriteFd(this->handle, buffer, len, (S64)offset);
++    if (written < 0) {
++        result.error = -translateErr(errno);
++    } else {
++        result.bytesWritten = (U64)written;
++    }
++#elif defined(__linux__) && !defined(__EMSCRIPTEN__)
+     U32 targetHandle = this->handle;
+     if (this->flags & K_O_APPEND) {
+         if (this->positionedWriteHandle == 0xFFFFFFFF) {
+diff --git a/source/io/fszipnode.cpp b/source/io/fszipnode.cpp
+index bda58a24..91feee5c 100644
+--- a/source/io/fszipnode.cpp
++++ b/source/io/fszipnode.cpp
+@@ -37,8 +37,13 @@ bool FsZipNode::moveToFileSystem(std::shared_ptr<FsNode> node) {
+         if (to < 0) {
+             return false;
+         }
++#ifdef CHIMERA_CORE
++        bool result = Platform::writeFd(to, node->link.c_str(), node->link.length()) == (S64)node->link.length();
++        Platform::closeFd(to);
++#else
+         bool result = ::write(to, node->link.c_str(), node->link.length()) == (S32)node->link.length();
+-        ::close(to);
++        ::close(to);
++#endif
+         if (!result) {
+             Platform::unlink((node->nativePath + EXT_LINK).c_str());
+         }
+@@ -53,12 +58,20 @@ bool FsZipNode::moveToFileSystem(std::shared_ptr<FsNode> node) {
+         S32 read;
+         U64 copied = 0;
+         while ((read = (S32)from->readNative(buffer, sizeof(buffer))) > 0) {
++#ifdef CHIMERA_CORE
++            if (Platform::writeFd(to, buffer, read) != read) {
++#else
+             if (::write(to, buffer, read) != read) {
++#endif
+                 break;
+             }
+             copied += read;
+         }
++#ifdef CHIMERA_CORE
++        S32 closed = Platform::closeFd(to);
++#else
+         S32 closed = ::close(to);
++#endif
+         if (read != 0 || copied != zipInfo.length || closed != 0) {
+             Platform::unlink(node->nativePath.c_str());
+             return false;
+diff --git a/source/kernel/devs/devurandom.cpp b/source/kernel/devs/devurandom.cpp
+index 6c444202..84b51ec7 100644
+--- a/source/kernel/devs/devurandom.cpp
++++ b/source/kernel/devs/devurandom.cpp
+@@ -36,7 +36,12 @@ public:
+     std::uniform_int_distribution<size_t> dist;
+ };
+ 
++#ifdef CHIMERA_CORE
++static U32 g_chimeraUrandomCounter = 0;
++DevURandom::DevURandom(const std::shared_ptr<FsNode>& node, U32 flags) : FsVirtualOpenNode(node, flags) , gen{0xB0ED1234u + (++g_chimeraUrandomCounter)}, dist{0, 255} {
++#else
+ DevURandom::DevURandom(const std::shared_ptr<FsNode>& node, U32 flags) : FsVirtualOpenNode(node, flags) , gen{std::random_device{}()}, dist{0, 255} {
++#endif
+ }
+ 
+ U32 DevURandom::readNative(U8* buffer, U32 len) {
+diff --git a/source/kernel/kscheduler.cpp b/source/kernel/kscheduler.cpp
+index 931e2f53..62ec97f2 100644
+--- a/source/kernel/kscheduler.cpp
++++ b/source/kernel/kscheduler.cpp
+@@ -155,7 +155,9 @@ static U64 schedulerMicroCounter() {
+ #endif
+     // Scheduling uses monotonic host time, independent of the guest's clock
+     // adjustment and changes to the system date/time.
+-#ifdef __EMSCRIPTEN__
++#ifdef CHIMERA_CORE
++    return KSystem::getMicroCounter();
++#elif defined(__EMSCRIPTEN__)
+     return (U64)(emscripten_get_now() * 1000.0);
+ #else
+     return (U64)std::chrono::duration_cast<std::chrono::microseconds>(
+@@ -378,4 +380,76 @@ void waitForProcessToFinish(const KProcessPtr& process, KThread* thread) {
+         runThreadSlice(thread);
+     }
+ }
++
++#ifdef CHIMERA_CORE
++extern void chimeraAdvanceVirtualMicros(U64 us);
++extern void chimeraSetVirtualMicros(U64 us);
++extern U64 chimeraGetVirtualMicros();
++extern void chimeraAddExecutedInstructions(U64 count);
++
++void chimeraStepFrame(U64 frameEndMicros, U32 instructionsPerQuantum, U32 microsPerQuantum) {
++    runTimers();
++    U32 maxQuanta = 256;
++    while (chimeraGetVirtualMicros() < frameEndMicros && maxQuanta-- > 0) {
++        if (scheduledThreads.isEmpty()) {
++            if (KSystem::getRunningProcessCount() == 0) {
++                chimeraSetVirtualMicros(frameEndMicros);
++                break;
++            }
++            U32 nextMs = getNextTimer();
++            U64 now = chimeraGetVirtualMicros();
++            U64 target = frameEndMicros;
++            if (nextMs != 0xFFFFFFFFu) {
++                U64 wake = now + (U64)nextMs * 1000ULL;
++                if (wake < target) target = wake;
++                if (target == now) target = std::min(frameEndMicros, now + 1000ULL);
++            }
++            chimeraSetVirtualMicros(target);
++            runTimers();
++            continue;
++        }
++        KListNode<KThread*>* node = scheduledThreads.front();
++        KThread* currentThread = (KThread*)node->data;
++        KNativeSystem::scheduledNewThread(currentThread);
++        sysCallTime = 0;
++        ChangeThread c(currentThread);
++        static U64 rdtsc = 0;
++        currentThread->cpu->instructionCount = rdtsc;
++        currentThread->cpu->blockInstructionCount = 0;
++        currentThread->cpu->yield = false;
++        currentThread->cpu->nextOp = currentThread->cpu->getNextOp();
++        if (!currentThread->ptraceStopped) {
++            try {
++                while (!currentThread->cpu->yield &&
++                       currentThread->cpu->blockInstructionCount < instructionsPerQuantum) {
++                    currentThread->cpu->run();
++                }
++            } catch (...) {
++                currentThread->cpu->nextOp = nullptr;
++            }
++        }
++        U64 ran = currentThread->cpu->blockInstructionCount;
++        currentThread->cpu->instructionCount += ran;
++        rdtsc = currentThread->cpu->instructionCount;
++        chimeraAddExecutedInstructions(ran);
++        U64 dt = (ran * microsPerQuantum + instructionsPerQuantum - 1) / instructionsPerQuantum;
++        if (dt == 0) dt = 1;
++        U64 now = chimeraGetVirtualMicros();
++        if (now + dt > frameEndMicros) dt = frameEndMicros - now;
++        chimeraAdvanceVirtualMicros(dt);
++        currentThread->userTime += dt;
++        finishThreadTurn(currentThread);
++        runTimers();
++    }
++    if (chimeraGetVirtualMicros() < frameEndMicros) {
++        chimeraSetVirtualMicros(frameEndMicros);
++        runTimers();
++    }
++    XServer* server = XServer::getServer(true);
++    if (server) {
++        server->isDisplayDirty = true;
++        server->draw();
++    }
++}
++#endif
+ #endif
+diff --git a/source/opengl/osmesa/osmesa.cpp b/source/opengl/osmesa/osmesa.cpp
+index 060eb078..83d9fede 100644
+--- a/source/opengl/osmesa/osmesa.cpp
++++ b/source/opengl/osmesa/osmesa.cpp
+@@ -19,7 +19,9 @@
+ 
+ #ifdef BOXEDWINE_OPENGL_OSMESA
+ #include <SDL3/SDL_opengl.h>
++#ifndef CHIMERA_STATIC_OSMESA
+ #include <SDL3/SDL.h>
++#endif
+ #include "../glcommon.h"
+ 
+ #include <stdio.h>
+@@ -402,7 +404,23 @@ static void* pDLL;
+ #undef GL_EXT_FUNCTION
+ #define GL_EXT_FUNCTION(func, RET, PARAMS) ext_gl##func = (gl##func##_func)pOSMesaGetProcAddress("gl" #func);
+ 
++#ifdef CHIMERA_STATIC_OSMESA
++extern "C" {
++    OSMesaContext OSMesaCreateContextAttribs(const int* attribList, OSMesaContext sharelist);
++    void OSMesaDestroyContext(OSMesaContext ctx);
++    GLboolean OSMesaMakeCurrent(OSMesaContext ctx, void* buffer, GLenum type, GLsizei width, GLsizei height);
++    OSMESAproc OSMesaGetProcAddress(const char* funcName);
++    void OSMesaPixelStore(GLint pname, GLint value);
++}
++#endif
+ static void initMesaOpenGL() {    
++#ifdef CHIMERA_STATIC_OSMESA
++    pOSMesaGetProcAddress = ::OSMesaGetProcAddress;
++    pOSMesaMakeCurrent = ::OSMesaMakeCurrent;
++    pOSMesaCreateContextAttribs = ::OSMesaCreateContextAttribs;
++    pOSMesaDestroyContext = ::OSMesaDestroyContext;
++    pOSMesaPixelStore = ::OSMesaPixelStore;
++#else
+     if (!pDLL) {
+         BString libPath = KSystem::exePath + LIBRARY_NAME;
+         pDLL = SDL_LoadObject(LIBRARY_NAME);
+@@ -419,6 +437,7 @@ static void initMesaOpenGL() {
+     pOSMesaCreateContextAttribs = (fn_OSMesaCreateContextAttribs)SDL_LoadFunction(pDLL, "OSMesaCreateContextAttribs");
+     pOSMesaDestroyContext = (fn_OSMesaDestroyContext)SDL_LoadFunction(pDLL, "OSMesaDestroyContext");
+     pOSMesaPixelStore = (fn_OSMesaPixelStore)SDL_LoadFunction(pDLL, "OSMesaPixelStore");
++#endif
+ 
+     pglFinish = pOSMesaGetProcAddress("glFinish");
+     pglFlush = pOSMesaGetProcAddress("glFlush");
+diff --git a/source/sdl/startupArgs.cpp b/source/sdl/startupArgs.cpp
+index 6ddb0ff0..8d99cd4f 100644
+--- a/source/sdl/startupArgs.cpp
++++ b/source/sdl/startupArgs.cpp
+@@ -1032,6 +1032,9 @@ bool StartUpArgs::apply() {
+             KThread* thread = process->startProcess(this->workingDir, this->args, this->envValues, this->userId, this->groupId, this->effectiveUserId, this->effectiveGroupId);
+             result = thread != nullptr;
+         }
++#ifdef CHIMERA_CORE
++        return result;
++#endif
+         if (result) {
+             if (!doMainLoop()) {
+ #ifdef BOXEDWINE_LOCAL_SERVER

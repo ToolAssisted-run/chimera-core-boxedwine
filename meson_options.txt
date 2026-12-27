@@ -1,0 +1,3 @@
+option('minibox_dir', type: 'string', value: '', description: 'Path to chimera-common-minibox')
+option('mesa_guest_dir', type: 'string', value: '', description: 'Optional path to guest/host Mesa OSMesa build')
+option('guest_build', type: 'boolean', value: false, description: 'Build core.wbx for the miniBox sandbox')

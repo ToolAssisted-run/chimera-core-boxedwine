@@ -1,0 +1,36 @@
+{
+  "package": "boxedwine",
+  "effectiveTerms": "GPL-2.0-or-later, with MIT, BSD-3-Clause, and Zlib components",
+  "commercialUse": "allowed under the GPL",
+  "note": "The core is BoxedWine (GPL-2.0-or-later) built in single-threaded x86 interpreter mode with this repository's patches and Chimera integration (GPL-2.0-or-later), bundled zlib/minizip (Zlib), Berkeley SoftFloat (BSD-3-Clause), libudfread (LGPL-2.1-or-later), and optional Mesa softpipe/OSMesa (MIT). No TinyCore Linux image, Wine binaries, or Windows software are included.",
+  "components": [
+    {
+      "name": "chimera-core-boxedwine (integration and patches)",
+      "license": "GPL-2.0-or-later",
+      "url": "https://github.com/ToolAssisted-run/chimera-core-boxedwine",
+      "commit": "{selfCommit}",
+      "file": "LICENSE",
+      "sourceUrl": "https://github.com/ToolAssisted-run/chimera-core-boxedwine/archive/{commit}.tar.gz"
+    },
+    {
+      "name": "BoxedWine",
+      "license": "GPL-2.0-or-later",
+      "url": "https://github.com/danoon2/Boxedwine",
+      "commit": "{submodule:extern/boxedwine}",
+      "file": "extern/boxedwine/license.txt",
+      "sourceUrl": "https://github.com/danoon2/Boxedwine/archive/{commit}.tar.gz"
+    },
+    {
+      "name": "Berkeley SoftFloat (vendored in BoxedWine)",
+      "license": "BSD-3-Clause",
+      "url": "http://www.jhauser.us/arithmetic/SoftFloat.html",
+      "file": "extern/boxedwine/lib/softfloat/COPYING.txt"
+    },
+    {
+      "name": "zlib / minizip (vendored in BoxedWine)",
+      "license": "Zlib",
+      "url": "https://zlib.net/",
+      "file": "extern/boxedwine/lib/zlib/README"
+    }
+  ]
+}
