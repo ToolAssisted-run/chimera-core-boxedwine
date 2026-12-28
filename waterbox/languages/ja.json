@@ -16,6 +16,8 @@
 		"setting.bpp.about": "Emulated display color depth (8, 16, or 32 bits per pixel).",
 		"setting.cpu_mhz": "仮想 CPU クロック (MHz)",
 		"setting.cpu_mhz.about": "Controls the deterministic instruction budget executed per 60 Hz frame.",
+		"setting.dll_overrides": "Wine DLL オーバーライド",
+		"setting.dll_overrides.about": "任意の WINEDLLOVERRIDES 文字列（例: msvbvm60=n,b;comctl32=n,b）。ゲームと一緒に追加した .dll/.ocx は自動的に native,builtin として登録されます。",
 		"setting.program": "アーカイブ内の実行ファイル",
 		"setting.program.about": "Optional executable path to launch when the Game slot holds a .zip archive or CD-ROM image (for example, game.exe or setup.bat).",
 		"setting.renderer": "ビデオレンダラー",
@@ -27,9 +29,9 @@
 		"setting.windows_version": "Windows バージョン",
 		"setting.windows_version.about": "Windows version reported to applications by Wine.",
 		"slot.game": "プログラム / ゲーム",
-		"slot.game.help": "A Windows executable (.exe or .bat), a zipped Windows program folder (.zip), a CD-ROM image (.iso/.cue), or a standalone 32-bit x86 Linux ELF (.elf).",
+		"slot.game.help": "Windows 実行ファイル (.exe/.bat) と任意の .dll/.ocx、ZIP 圧縮フォルダ (.zip)、CD-ROM イメージ (.iso/.cue)、または 32 ビット x86 Linux ELF (.elf)。",
 		"slot.rootfs": "TinyCore + Wine ルートファイルシステム",
-		"slot.rootfs.help": "A BoxedWine TinyCore Linux + Wine root filesystem archive (.zip), required for running Windows .exe/.bat/CD-ROM titles.",
+		"slot.rootfs.help": "BoxedWine 用の TinyCore Linux + Wine ルートファイルシステムやオフラインランタイムの ZIP アーカイブ（複数指定して重ね合わせ可能）。Windows ソフト実行に必須です。",
 		"slot.savedata": "セーブデータ (オーバーレイ)",
 		"slot.savedata.help": "Optional overlay.zip exported via Emulator > Export Save Data, holding files created or modified by Wine and the game."
 	}

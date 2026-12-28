@@ -17,3 +17,12 @@
 - Start with single-threaded x86 interpreter + 2D/GDI software framebuffer (with optional static OSMesa build flag) and full in-memory overlay filesystem.
 - Exclude host socket backends (`knativesocket.cpp`, `kbrowsersocket.cpp`) so the core contains zero network code.
 - Provide `rootfs` (TinyCore + Wine `.zip`), `game` (`.exe`/`.bat`/`.zip`/`.iso`/`.cue`/`.bin`/`.elf`), and `savedata` (`overlay.zip`) project slots.
+
+### 2026-12-28: Windows launch, archive, and offline runtime layering fixes (Chimera issue #888)
+
+- Stage standalone `.exe`/`.bat` and companion files in `/home/username/.wine/drive_c/app` (instead of `dosdevices/c:`, which overwrote Wine's `c: -> ../drive_c` symlink from `rootfs.zip`).
+- Mount `.zip` game archives directly at `/home/username/.wine/drive_c/app` via BoxedWine's `-mount` copy-on-write zip mount, auto-selecting the shallowest non-uninstaller `.exe`/`.bat` when `program` is blank.
+- Support multiple `.zip` archives in the `rootfs` slot (e.g., split `Wine.zip` + `TinyCore.zip` plus offline runtime layers such as Visual Basic 6 DLLs), falling back to a `rootfs.zip` firmware file when the slot is empty.
+- Support companion `.dll`/`.ocx` files alongside the game (staged into both the game directory and `drive_c/windows/system32`), auto-register `<stem>=n,b` in `WINEDLLOVERRIDES`, and expose a `dll_overrides` setting for explicit Wine DLL overrides.
+- Apply the `windows_version` setting to `/home/username/.wine/user.reg` before process launch, fix `-cdrom` argument syntax, support DEFLATE-compressed `overlay.zip` imports, and route `BReadFile`/`BWriteFile`, `FsZipOpenNode` direct handles, and `Fs::deleteNativeDirAndAllFilesInDir` through the in-memory RAM filesystem hooks.
+- Added synthetic `/bin/wine` x86 ELF probe tests in `waterbox/tests/gen-x86-elf.py` and `waterbox/run-gate.sh` covering stacked `rootfs` zips, `game.zip` auto-detection, companion DLLs, intact `dosdevices/c:` symlink traversal, `windows_version` registry patching, `WINEDLLOVERRIDES` merging, and `rootfs.zip` firmware fallback. Real commercial Windows games and Microsoft runtime DLLs remain excluded and untested on CI.

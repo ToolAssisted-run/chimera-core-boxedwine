@@ -250,16 +250,99 @@ bool chimeraRamFsImportZipBytes(const uint8_t* zipData, size_t zipLen) {
 	while (pos + 30 <= zipLen && get32(zipData + pos) == 0x04034b50u) {
 		uint16_t method = get16(zipData + pos + 8);
 		uint32_t compSz = get32(zipData + pos + 18);
+		uint32_t uncompSz = get32(zipData + pos + 22);
 		uint16_t nameLen = get16(zipData + pos + 26);
 		uint16_t extraLen = get16(zipData + pos + 28);
 		size_t dataPos = pos + 30 + nameLen + extraLen;
 		if (dataPos + compSz > zipLen) return false;
 		std::string name((const char*)(zipData + pos + 30), nameLen);
-		if (method == 0 && !name.empty() && name.back() != '/' && name.find("..") == std::string::npos) {
-			chimeraRamFsPutFile(std::string(CHIMERA_RAM_ROOT) + "/" + name, zipData + dataPos, compSz);
+		for (char& c : name) if (c == '\\') c = '/';
+		if (!name.empty() && name.back() != '/' && name.find("..") == std::string::npos) {
+			if (method == 0) {
+				chimeraRamFsPutFile(std::string(CHIMERA_RAM_ROOT) + "/" + name, zipData + dataPos, compSz);
+			} else if (method == 8) {
+				std::vector<uint8_t> dst(uncompSz);
+				z_stream zs = {};
+				zs.next_in = (Bytef*)(zipData + dataPos);
+				zs.avail_in = compSz;
+				zs.next_out = dst.empty() ? nullptr : dst.data();
+				zs.avail_out = uncompSz;
+				if (inflateInit2(&zs, -MAX_WBITS) == Z_OK) {
+					int rc = inflate(&zs, Z_FINISH);
+					inflateEnd(&zs);
+					if (rc == Z_STREAM_END || (uncompSz == 0 && rc == Z_OK)) {
+						chimeraRamFsPutFile(std::string(CHIMERA_RAM_ROOT) + "/" + name, dst.data(), zs.total_out);
+					}
+				}
+			}
 		}
 		pos = dataPos + compSz;
 	}
+	return true;
+}
+
+bool chimeraRamFsImportZipFile(const char* zipPath) {
+	if (!zipPath || !zipPath[0]) return false;
+	unzFile uf = unzOpen(zipPath);
+	if (!uf) return false;
+	bool ok = true;
+	if (unzGoToFirstFile(uf) == UNZ_OK) {
+		std::vector<uint8_t> buf;
+		do {
+			unz_file_info info = {};
+			char nameBuf[512] = {};
+			if (unzGetCurrentFileInfo(uf, &info, nameBuf, sizeof(nameBuf) - 1, nullptr, 0, nullptr, 0) != UNZ_OK) {
+				ok = false;
+				break;
+			}
+			std::string name(nameBuf);
+			for (char& c : name) if (c == '\\') c = '/';
+			while (!name.empty() && name.front() == '/') name.erase(name.begin());
+			if (name.empty() || name.find("..") != std::string::npos) continue;
+			if (name.back() == '/') {
+				chimeraRamFsMkdirP(std::string(CHIMERA_RAM_ROOT) + "/" + name);
+				continue;
+			}
+			if (unzOpenCurrentFile(uf) != UNZ_OK) {
+				ok = false;
+				break;
+			}
+			buf.resize((size_t)info.uncompressed_size);
+			size_t got = 0;
+			while (got < buf.size()) {
+				int n = unzReadCurrentFile(uf, buf.data() + got, (unsigned)(buf.size() - got));
+				if (n <= 0) { ok = false; break; }
+				got += (size_t)n;
+			}
+			unzCloseCurrentFile(uf);
+			if (!ok) break;
+			chimeraRamFsPutFile(std::string(CHIMERA_RAM_ROOT) + "/" + name, buf.data(), buf.size());
+		} while (unzGoToNextFile(uf) == UNZ_OK);
+	}
+	unzClose(uf);
+	return ok;
+}
+
+bool chimeraZipListFiles(const char* zipPath, std::vector<std::string>& outFiles) {
+	outFiles.clear();
+	if (!zipPath || !zipPath[0]) return false;
+	unzFile uf = unzOpen(zipPath);
+	if (!uf) return false;
+	if (unzGoToFirstFile(uf) == UNZ_OK) {
+		do {
+			unz_file_info info = {};
+			char nameBuf[512] = {};
+			if (unzGetCurrentFileInfo(uf, &info, nameBuf, sizeof(nameBuf) - 1, nullptr, 0, nullptr, 0) == UNZ_OK) {
+				std::string name(nameBuf);
+				for (char& c : name) if (c == '\\') c = '/';
+				while (!name.empty() && name.front() == '/') name.erase(name.begin());
+				if (!name.empty() && name.back() != '/' && name.find("..") == std::string::npos) {
+					outFiles.push_back(name);
+				}
+			}
+		} while (unzGoToNextFile(uf) == UNZ_OK);
+	}
+	unzClose(uf);
 	return true;
 }
 
@@ -324,7 +407,12 @@ int Platform::access(const char* raw, int mode) {
 	if (isRamPath(p)) {
 		return g_ramFs.count(p) ? 0 : (errno = ENOENT, -1);
 	}
-	return ::access(raw, mode);
+	if (mode & W_OK) {
+		errno = EROFS;
+		return -1;
+	}
+	Stat st;
+	return ::stat(raw, &st);
 }
 
 int Platform::stat(const char* raw, Stat* buf) {
@@ -418,6 +506,22 @@ int Platform::rmdir(const char* raw) {
 	}
 	errno = EROFS;
 	return -1;
+}
+
+U32 Platform::removeAll(const char* raw) {
+	std::string p = normPath(raw);
+	if (!isRamPath(p)) return 0;
+	std::string prefix = p + "/";
+	U32 removed = 0;
+	for (auto it = g_ramFs.begin(); it != g_ramFs.end(); ) {
+		if (it->first == p || it->first.compare(0, prefix.size(), prefix) == 0) {
+			it = g_ramFs.erase(it);
+			removed++;
+		} else {
+			++it;
+		}
+	}
+	return removed;
 }
 
 int Platform::utime(const char* raw, Utimbuf* times) {

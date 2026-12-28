@@ -5,6 +5,7 @@
 #include "boxedwine.h"
 #include "chimera-platform.h"
 #include "knativesystem.h"
+#include "../extern/boxedwine/source/io/fszip.h"
 #include "../extern/boxedwine/source/sdl/startupArgs.h"
 #include "../extern/boxedwine/source/emulation/softmmu/kmemory_soft.h"
 #include "../extern/boxedwine/source/x11/x11.h"
@@ -169,6 +170,9 @@ static char g_loadError[512] = "";
 static bool g_running = false;
 static uint64_t g_frameCount = 0;
 static uint32_t g_cpuMhz = 100;
+static std::string g_winVer = "win98";
+static std::string g_autoDllOverrides;
+static std::string g_userDllOverrides;
 static uint8_t g_btnNow[NUM_BUTTONS] = {};
 static uint8_t g_btnPrev[NUM_BUTTONS] = {};
 static int32_t g_axis[2] = { 32768, 32768 };
@@ -176,6 +180,172 @@ static int g_lastMouseX = -1, g_lastMouseY = -1;
 static int16_t g_audioBuf[CHIMERA_AUDIO_PAIRS_PER_FRAME * 2] = {};
 static std::vector<uint8_t> g_saveZip;
 static std::vector<uint8_t> g_stateDomain; // live snapshot domain (registers + RAM digest + frame)
+
+static void appendDllOverride(std::string& dst, const std::string& entry) {
+	if (entry.empty()) return;
+	if (!dst.empty() && dst.back() != ';') dst.push_back(';');
+	dst += entry;
+}
+
+static std::string dllStemLower(const std::string& path) {
+	std::string base = toLowerStr(basenameOf(path));
+	size_t dot = base.rfind('.');
+	if (dot != std::string::npos) base.resize(dot);
+	return base;
+}
+
+static std::string trimStr(const std::string& s) {
+	size_t a = 0;
+	while (a < s.size() && std::isspace((unsigned char)s[a])) a++;
+	size_t b = s.size();
+	while (b > a && std::isspace((unsigned char)s[b - 1])) b--;
+	return s.substr(a, b - a);
+}
+
+// BoxedWine mounts -zip archives in order with earlier zips taking priority on
+// overlapping paths (FsZip::init skips paths that already exist). Users
+// naturally list base rootfs first and add-on runtime layers (e.g. vbrun6)
+// second, while BoxedWine Wine+TinyCore pairs use depends.txt/fullfills.txt.
+// Reverse user order so later add-on layers override earlier ones, then keep
+// every depended-on base archive underneath the archive that depends on it.
+static std::vector<std::string> orderRootfsZips(const std::vector<std::string>& in) {
+	const size_t n = in.size();
+	if (n <= 1) return in;
+	std::vector<std::string> base(n), dep(n), ful(n);
+	for (size_t i = 0; i < n; i++) {
+		base[i] = toLowerStr(basenameOf(in[i]));
+		BString tmp;
+		if (FsZip::readFileFromZip(BString::copy(in[i].c_str()), B("depends.txt"), tmp)) {
+			dep[i] = toLowerStr(trimStr(tmp.c_str()));
+		}
+		tmp = B("");
+		if (FsZip::readFileFromZip(BString::copy(in[i].c_str()), B("fullfills.txt"), tmp)) {
+			ful[i] = toLowerStr(trimStr(tmp.c_str()));
+		}
+	}
+	auto dependsOn = [&](size_t a, size_t b) {
+		return !dep[a].empty() && (dep[a] == base[b] || (!ful[b].empty() && dep[a] == ful[b]));
+	};
+	std::vector<size_t> order;
+	order.reserve(n);
+	for (size_t i = n; i > 0; i--) order.push_back(i - 1);
+	for (size_t iter = 0; iter < n * n; iter++) {
+		bool moved = false;
+		for (size_t p = 0; p < n && !moved; p++) {
+			for (size_t q = p + 1; q < n; q++) {
+				if (dependsOn(order[q], order[p]) && !dependsOn(order[p], order[q])) {
+					size_t baseIdx = order[p];
+					order.erase(order.begin() + (ptrdiff_t)p);
+					order.insert(order.begin() + (ptrdiff_t)q, baseIdx);
+					moved = true;
+					break;
+				}
+			}
+		}
+		if (!moved) break;
+	}
+	std::vector<std::string> out;
+	out.reserve(n);
+	for (size_t idx : order) out.push_back(in[idx]);
+	return out;
+}
+
+static bool isPrimaryLaunchExt(const std::string& p) {
+	return endsWithCI(p, ".elf") || endsWithCI(p, ".exe") || endsWithCI(p, ".bat") ||
+	       endsWithCI(p, ".zip") || endsWithCI(p, ".iso") || endsWithCI(p, ".cue") ||
+	       endsWithCI(p, ".bin");
+}
+
+static void patchWineUserRegVersion(const std::string& version) {
+	if (version.empty()) return;
+	std::shared_ptr<FsNode> node = Fs::getNodeFromLocalPath(B(""), B("/home/username/.wine/user.reg"), true);
+	if (!node) return;
+	FsOpenNode* openNode = node->open(K_O_RDONLY);
+	if (!openNode) return;
+	std::string reg;
+	U8 buffer[4096];
+	U32 len;
+	while ((len = openNode->readNative(buffer, sizeof(buffer))) > 0 && len != (U32)-1) {
+		reg.append((const char*)buffer, len);
+	}
+	openNode->close();
+	FsOpenNode::destroy(openNode);
+
+	const std::string section = "[Software\\\\Wine]";
+	const std::string sectionLower = toLowerStr(section);
+	const std::string keyPrefix = "\"version\"=";
+	const std::string entry = "\"Version\"=\"" + version + "\"";
+	size_t insertAt = std::string::npos;
+	bool inSection = false;
+	bool replaced = false;
+
+	for (size_t pos = 0; pos < reg.size(); ) {
+		size_t next = reg.find('\n', pos);
+		next = (next == std::string::npos) ? reg.size() : next + 1;
+		std::string line = reg.substr(pos, next - pos);
+		while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+		std::string lowerLine = toLowerStr(line);
+		if (!line.empty() && line[0] == '[') {
+			if (inSection) break;
+			if (lowerLine == sectionLower ||
+			    (lowerLine.size() > sectionLower.size() &&
+			     lowerLine.compare(0, sectionLower.size(), sectionLower) == 0 &&
+			     (lowerLine[sectionLower.size()] == ' ' || lowerLine[sectionLower.size()] == '\t'))) {
+				inSection = true;
+				insertAt = next;
+			}
+		} else if (inSection) {
+			if (lowerLine.compare(0, keyPrefix.size(), keyPrefix) == 0) {
+				if (lowerLine == toLowerStr(entry)) return;
+				reg.replace(pos, line.size(), entry);
+				replaced = true;
+				break;
+			}
+			if (!line.empty() && line[0] == '#') insertAt = next;
+		}
+		pos = next;
+	}
+	if (!replaced) {
+		if (insertAt == std::string::npos) {
+			if (!reg.empty() && reg.back() != '\n') reg.push_back('\n');
+			reg += "\n" + section + "\n";
+			insertAt = reg.size();
+		} else if (insertAt > 0 && reg[insertAt - 1] != '\n') {
+			reg.insert(insertAt++, "\n");
+		}
+		reg.insert(insertAt, entry + "\n");
+	}
+
+	openNode = node->open(K_O_WRONLY | K_O_TRUNC);
+	if (!openNode) return;
+	openNode->writeNative((U8*)reg.data(), (U32)reg.size());
+	openNode->close();
+	FsOpenNode::destroy(openNode);
+}
+
+void chimeraPreLaunchHook(BString&, std::vector<BString>&, std::vector<BString>& envValues) {
+	patchWineUserRegVersion(g_winVer);
+
+	std::string combined = g_autoDllOverrides;
+	appendDllOverride(combined, g_userDllOverrides);
+	if (!combined.empty()) {
+		bool merged = false;
+		for (auto& ev : envValues) {
+			if (ev.startsWith("WINEDLLOVERRIDES=")) {
+				std::string cur = ev.c_str();
+				if (!cur.empty() && cur.back() != '=' && cur.back() != ';') cur.push_back(';');
+				cur += combined;
+				ev = BString::copy(cur.c_str());
+				merged = true;
+				break;
+			}
+		}
+		if (!merged) {
+			std::string full = "WINEDLLOVERRIDES=" + combined;
+			envValues.push_back(BString::copy(full.c_str()));
+		}
+	}
+}
 
 static int failInit(const char* key, const char* arg1 = nullptr, const char* arg2 = nullptr) {
 	if (arg1 && arg2) snprintf(g_loadError, sizeof(g_loadError), "%s\x1f%s\x1f%s", key, arg1, arg2);
@@ -207,6 +377,9 @@ int Init() {
 	g_loadError[0] = '\0';
 	g_running = false;
 	g_frameCount = 0;
+	g_winVer = "win98";
+	g_autoDllOverrides.clear();
+	g_userDllOverrides.clear();
 	memset(g_btnNow, 0, sizeof(g_btnNow));
 	memset(g_btnPrev, 0, sizeof(g_btnPrev));
 	g_axis[0] = 32768;
@@ -224,6 +397,7 @@ int Init() {
 	std::string winVer = "win98";
 	std::string program;
 	std::string arguments;
+	std::string dllOverrides;
 	std::string cpuMhzStr = "100";
 	std::string rtcStr = "946684800";
 
@@ -233,9 +407,12 @@ int Init() {
 	jsonGetString(settingsJson, "windows_version", winVer);
 	jsonGetString(settingsJson, "program", program);
 	jsonGetString(settingsJson, "arguments", arguments);
+	jsonGetString(settingsJson, "dll_overrides", dllOverrides);
 	jsonGetString(settingsJson, "cpu_mhz", cpuMhzStr);
 	jsonGetString(settingsJson, "rtc_start", rtcStr);
 
+	g_winVer = winVer;
+	g_userDllOverrides = dllOverrides;
 	g_cpuMhz = (uint32_t)std::clamp((int)strtol(cpuMhzStr.c_str(), nullptr, 10), 10, 1000);
 	uint64_t rtcStart = (uint64_t)strtoull(rtcStr.c_str(), nullptr, 10);
 
@@ -260,21 +437,34 @@ int Init() {
 		return failInit("error.no_game");
 	}
 
-	std::string gamePath = resolveMounted(gameFiles[0]);
+	// Pick the primary launch file (allows companion .dll/.ocx files in any order).
+	size_t primaryIdx = 0;
+	for (size_t i = 0; i < gameFiles.size(); i++) {
+		if (isPrimaryLaunchExt(gameFiles[i])) {
+			primaryIdx = i;
+			break;
+		}
+	}
+	std::string gamePath = resolveMounted(gameFiles[primaryIdx]);
 	if (!fileExists(gamePath)) {
 		return failInit("error.not_read", gamePath.c_str());
 	}
 
-	std::string rootfsPath;
-	if (!rootfsFiles.empty()) {
-		rootfsPath = resolveMounted(rootfsFiles[0]);
-		if (!fileExists(rootfsPath)) {
-			return failInit("error.not_read", rootfsPath.c_str());
+	// Resolve one or more rootfs/runtime .zip layers (also check firmware rootfs.zip fallback).
+	std::vector<std::string> rootfsPaths;
+	for (const auto& rf : rootfsFiles) {
+		std::string rp = resolveMounted(rf);
+		if (!fileExists(rp)) {
+			return failInit("error.not_read", rp.c_str());
 		}
+		rootfsPaths.push_back(rp);
+	}
+	if (rootfsPaths.empty() && fileExists("rootfs.zip")) {
+		rootfsPaths.push_back("rootfs.zip");
 	}
 
 	const bool isElf = endsWithCI(gamePath, ".elf");
-	if (!isElf && rootfsPath.empty()) {
+	if (!isElf && rootfsPaths.empty()) {
 		return failInit("error.no_rootfs", gamePath.c_str());
 	}
 
@@ -288,14 +478,13 @@ int Init() {
 	chimeraRamFsMkdirP(std::string(CHIMERA_RAM_ROOT) + "/bin");
 	chimeraRamFsMkdirP(std::string(CHIMERA_RAM_ROOT) + "/home/username");
 
-	// Import savedata overlay.zip if present
+	// Import savedata overlay.zip (supports both stored and deflate-compressed zips)
 	if (!saveFiles.empty()) {
 		std::string savePath = resolveMounted(saveFiles[0]);
-		std::vector<uint8_t> saveBytes;
-		if (!readFileBytes(savePath.c_str(), saveBytes)) {
+		if (!fileExists(savePath)) {
 			return failInit("error.not_read", savePath.c_str());
 		}
-		if (!chimeraRamFsImportZipBytes(saveBytes.data(), saveBytes.size())) {
+		if (!chimeraRamFsImportZipFile(savePath.c_str())) {
 			return failInit("error.bad_save", savePath.c_str());
 		}
 	}
@@ -310,16 +499,40 @@ int Init() {
 	argvStr.push_back("-bpp");
 	argvStr.push_back(bppStr);
 	argvStr.push_back("-nosound"); // audio is still mixed deterministically via KDspAudio
+	argvStr.push_back("-env");
+	argvStr.push_back("WINEDEBUG=-all");
 	if (renderer == "osmesa") {
 		argvStr.push_back("-mesa");
-	} else {
-		argvStr.push_back("-env");
-		argvStr.push_back("WINEDEBUG=-all");
 	}
-	if (!rootfsPath.empty()) {
+	std::vector<std::string> orderedRootfs = orderRootfsZips(rootfsPaths);
+	for (const auto& rp : orderedRootfs) {
 		argvStr.push_back("-zip");
-		argvStr.push_back(rootfsPath);
+		argvStr.push_back(rp);
 	}
+
+	// Use drive_c/app (NEVER dosdevices/c:, which is a symlink to ../drive_c inside rootfs.zip!)
+	const std::string wineDriveC = std::string(CHIMERA_RAM_ROOT) + "/home/username/.wine/drive_c";
+	const std::string appDirHost = wineDriveC + "/app";
+	const std::string sys32Host = wineDriveC + "/windows/system32";
+	const std::string appDirGuest = "/home/username/.wine/drive_c/app";
+
+	auto stageCompanionFiles = [&](bool includePrimary, const std::string& targetDirHost) {
+		for (size_t i = 0; i < gameFiles.size(); i++) {
+			if (!includePrimary && i == primaryIdx) continue;
+			std::string fp = resolveMounted(gameFiles[i]);
+			std::vector<uint8_t> bytes;
+			if (!readFileBytes(fp.c_str(), bytes)) {
+				return failInit("error.not_read", fp.c_str());
+			}
+			std::string base = basenameOf(fp);
+			chimeraRamFsPutFile(targetDirHost + "/" + base, bytes.data(), bytes.size());
+			if (endsWithCI(base, ".dll") || endsWithCI(base, ".ocx")) {
+				chimeraRamFsPutFile(sys32Host + "/" + base, bytes.data(), bytes.size());
+				appendDllOverride(g_autoDllOverrides, dllStemLower(base) + "=n,b");
+			}
+		}
+		return 1;
+	};
 
 	if (isElf) {
 		std::vector<uint8_t> elfBytes;
@@ -330,28 +543,88 @@ int Init() {
 		chimeraRamFsPutFile(std::string(CHIMERA_RAM_ROOT) + "/bin/app.elf", elfBytes.data(), elfBytes.size());
 		argvStr.push_back("/bin/app.elf");
 	} else if (endsWithCI(gamePath, ".exe") || endsWithCI(gamePath, ".bat")) {
-		std::vector<uint8_t> exeBytes;
-		if (!readFileBytes(gamePath.c_str(), exeBytes)) {
-			return failInit("error.not_read", gamePath.c_str());
-		}
+		if (!stageCompanionFiles(true, appDirHost)) return 0;
 		std::string base = basenameOf(gamePath);
-		std::string appDir = std::string(CHIMERA_RAM_ROOT) + "/home/username/.wine/dosdevices/c:/app";
-		chimeraRamFsPutFile(appDir + "/" + base, exeBytes.data(), exeBytes.size());
 		argvStr.push_back("-w");
-		argvStr.push_back("/home/username/.wine/dosdevices/c:/app");
+		argvStr.push_back(appDirGuest);
 		argvStr.push_back("/bin/wine");
 		argvStr.push_back(base);
 	} else if (endsWithCI(gamePath, ".zip")) {
-		argvStr.push_back("-mount_drive");
+		// Mount game .zip directly at /home/username/.wine/drive_c/app (copy-on-write via FsZip).
+		argvStr.push_back("-mount");
 		argvStr.push_back(gamePath);
-		argvStr.push_back("d");
+		argvStr.push_back(appDirGuest);
+
+		std::vector<std::string> zipEntries;
+		chimeraZipListFiles(gamePath.c_str(), zipEntries);
+
+		std::string chosenRel;
+		if (!program.empty()) {
+			chosenRel = program;
+			for (char& c : chosenRel) if (c == '\\') c = '/';
+			while (!chosenRel.empty() && chosenRel.front() == '/') chosenRel.erase(chosenRel.begin());
+			std::string low = toLowerStr(chosenRel);
+			if (low.compare(0, 7, "c:/app/") == 0) chosenRel = chosenRel.substr(7);
+		} else {
+			// Auto-detect shallowest .exe/.bat inside the game archive (deprioritize uninstallers/installers).
+			struct Cand { int prio; int depth; std::string lower; std::string rel; };
+			std::vector<Cand> cands;
+			for (const auto& e : zipEntries) {
+				if (!endsWithCI(e, ".exe") && !endsWithCI(e, ".bat")) continue;
+				std::string bl = toLowerStr(basenameOf(e));
+				int prio = 0;
+				if (bl.find("unins") != std::string::npos || bl == "setup.exe" || bl == "install.exe") prio = 1;
+				int depth = (int)std::count(e.begin(), e.end(), '/');
+				cands.push_back({prio, depth, toLowerStr(e), e});
+			}
+			std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+				if (a.prio != b.prio) return a.prio < b.prio;
+				if (a.depth != b.depth) return a.depth < b.depth;
+				return a.lower < b.lower;
+			});
+			if (!cands.empty()) chosenRel = cands.front().rel;
+		}
+
+		std::string workDir = appDirGuest;
+		std::string stageDirHost = appDirHost;
+		std::string targetExe = "explorer.exe";
+		if (!chosenRel.empty()) {
+			size_t slash = chosenRel.rfind('/');
+			std::string exeDir;
+			if (slash != std::string::npos) {
+				exeDir = chosenRel.substr(0, slash);
+				workDir = appDirGuest + "/" + exeDir;
+				stageDirHost = appDirHost + "/" + exeDir;
+				targetExe = chosenRel.substr(slash + 1);
+			} else {
+				targetExe = chosenRel;
+			}
+			// Auto-register any DLLs shipped alongside the executable inside the .zip.
+			std::string dirPrefix = exeDir.empty() ? std::string() : (exeDir + "/");
+			for (const auto& e : zipEntries) {
+				if (!endsWithCI(e, ".dll") && !endsWithCI(e, ".ocx")) continue;
+				if (dirPrefix.empty()) {
+					if (e.find('/') == std::string::npos) {
+						appendDllOverride(g_autoDllOverrides, dllStemLower(e) + "=n,b");
+					}
+				} else if (e.size() > dirPrefix.size() &&
+				           e.compare(0, dirPrefix.size(), dirPrefix) == 0 &&
+				           e.find('/', dirPrefix.size()) == std::string::npos) {
+					appendDllOverride(g_autoDllOverrides, dllStemLower(e) + "=n,b");
+				}
+			}
+		}
+		if (!stageCompanionFiles(false, stageDirHost)) return 0;
+
 		argvStr.push_back("-w");
-		argvStr.push_back("/home/username/.wine/dosdevices/d:");
+		argvStr.push_back(workDir);
 		argvStr.push_back("/bin/wine");
-		argvStr.push_back(program.empty() ? "explorer.exe" : program);
+		argvStr.push_back(targetExe);
 	} else if (endsWithCI(gamePath, ".iso") || endsWithCI(gamePath, ".cue") || endsWithCI(gamePath, ".bin")) {
+		if (!stageCompanionFiles(false, appDirHost)) return 0;
 		argvStr.push_back("-cdrom");
-		argvStr.push_back("e:" + gamePath);
+		argvStr.push_back(gamePath);
+		argvStr.push_back("e");
 		argvStr.push_back("/bin/wine");
 		argvStr.push_back(program.empty() ? "explorer.exe" : program);
 	} else {

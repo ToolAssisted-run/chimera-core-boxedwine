@@ -22,8 +22,10 @@ void chimeraRamFsReset();
 void chimeraRamFsMkdirP(const std::string& path);
 void chimeraRamFsPutFile(const std::string& path, const uint8_t* data, size_t len);
 bool chimeraRamFsImportZipBytes(const uint8_t* zipData, size_t zipLen);
+bool chimeraRamFsImportZipFile(const char* zipPath);
 std::vector<uint8_t> chimeraRamFsExportZipBytes();
 uint64_t chimeraRamFsDigest();
+bool chimeraZipListFiles(const char* zipPath, std::vector<std::string>& outFiles);
 
 // Headless video framebuffer (32-bit BGRA, updated by KNativeScreen & /dev/fb0)
 void chimeraScreenConfigure(uint32_t w, uint32_t h, uint32_t bpp);

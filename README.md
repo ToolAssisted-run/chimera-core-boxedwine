@@ -13,9 +13,9 @@ A deterministic 32-bit x86 Linux / Wine emulator core for [Chimera](https://gith
 
 1. Download `boxedwine.chimeraCore` from the [Releases](https://github.com/ToolAssisted-run/chimera-core-boxedwine/releases) page.
 2. Place `boxedwine.chimeraCore` into Chimera's `Cores` folder.
-3. For Windows games, supply a BoxedWine TinyCore Linux + Wine root filesystem `.zip` (from the BoxedWine project) in the **TinyCore + Wine Root Filesystem** slot alongside your Windows game file (`.exe`, `.bat`, `.zip`, `.iso`, or `.cue`).
+3. For Windows games, supply one or more BoxedWine TinyCore Linux + Wine root filesystem `.zip` archives (from the BoxedWine project, plus any optional offline runtime `.zip` layers) in the **TinyCore + Wine Root Filesystem** slot alongside your Windows game file (`.exe`, `.bat`, `.zip`, `.iso`, or `.cue`) and any companion `.dll`/`.ocx` files. You can also set **DLL Overrides** (`WINEDLLOVERRIDES`) in settings when a game needs native DLL overrides.
 
-No TinyCore Linux image, Wine binaries, or Windows games are included in this repository or its releases.
+No TinyCore Linux image, Wine binaries, Microsoft runtime DLLs, or Windows games are included in this repository or its releases.
 
 ## Building and testing
 

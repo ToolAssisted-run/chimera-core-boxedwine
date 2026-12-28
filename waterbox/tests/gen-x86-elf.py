@@ -1,165 +1,30 @@
 #!/usr/bin/env python3
-"""Generates a 100% original minimal 32-bit x86 static Linux ELF binary for
+"""Generates 100% original minimal 32-bit x86 static Linux ELF binaries for
 BoxedWine's test scripts (zero libc, raw int 0x80 Linux syscalls).
 
-What the ELF exercises inside BoxedWine:
-  1. 32-bit x86 CPU interpreter + softmmu
-  2. Deterministic virtual clock via gettimeofday (syscall 78)
-  3. Deterministic /dev/urandom via open/read/close (syscalls 5, 3, 6)
-  4. Writable in-memory overlay FS: reads /tmp/seed.bin if present, and writes
-     a 32-byte record [tv_sec, tv_usec, urandom[0..7], seed[0..7], iter] to
-     /tmp/out.bin (exported via overlay.zip)
-  5. Framebuffer output: opens /dev/fb0 and writes 64 pixels per loop iteration
-     whose color depends on (iter ^ tv_sec ^ seed[0]), then sleeps 16 ms via
-     nanosleep (syscall 162) and repeats.
+Modes:
+  gen-x86-elf.py <out.elf>
+    Standalone ELF exercising x86 interpreter, gettimeofday, /dev/urandom,
+    /tmp/seed.bin -> /tmp/out.bin overlay persistence, /dev/fb0, and nanosleep.
+
+  gen-x86-elf.py --wine-probe <out.elf>
+    Synthetic /bin/wine probe ELF placed inside a test rootfs .zip. Records
+    launch state into /tmp/probe.txt (cwd, argv[1], WINEDLLOVERRIDES env var,
+    dosdevices/c: symlink resolution, layered rootfs override DLL, companion
+    msvbvm60.dll in system32, argv[1] header read relative to cwd, and patched
+    user.reg), writes save_check.txt in cwd, and draws to /dev/fb0.
 """
 import struct
 import sys
 
 VADDR = 0x08048000
-DATA_OFF = 0x0400  # read/write data segment at VADDR + 0x0400 (single RWX PT_LOAD)
-DATA_VA = VADDR + DATA_OFF
-
-# Layout inside DATA_VA:
-# +0x00: "/dev/urandom\0"
-# +0x10: "/tmp/seed.bin\0"
-# +0x20: "/tmp/out.bin\0"
-# +0x30: "/dev/fb0\0"
-# +0x40: struct timeval (8 bytes)
-# +0x48: urandom buf (8 bytes)
-# +0x50: seed buf (8 bytes)
-# +0x58: iter counter (4 bytes)
-# +0x60: struct timespec {0, 16000000} (8 bytes)
-# +0x80: pixel buffer (256 bytes = 64 BGRA pixels)
 
 
-def build_elf() -> bytes:
-    code = bytearray()
+def pack_elf32(code: bytes, data: bytes, data_off: int, total_size: int) -> bytes:
     entry_va = VADDR + 0x80
-
-    def emit(b: bytes):
-        code.extend(b)
-
-    def mov_r32_imm32(reg: int, val: int):
-        emit(bytes([0xB8 + reg]) + struct.pack("<I", val & 0xFFFFFFFF))
-
-    def mov_m32_r32(addr: int, reg: int):
-        # 89 /r with mod=00 rm=101 (disp32)
-        emit(bytes([0x89, (reg << 3) | 5]) + struct.pack("<I", addr & 0xFFFFFFFF))
-
-    def mov_r32_m32(reg: int, addr: int):
-        emit(bytes([0x8B, (reg << 3) | 5]) + struct.pack("<I", addr & 0xFFFFFFFF))
-
-    def int80():
-        emit(b"\xCD\x80")
-
-    # 1. gettimeofday(DATA_VA+0x40, NULL) -> eax=78, ebx=tv, ecx=0
-    mov_r32_imm32(0, 78)
-    mov_r32_imm32(3, DATA_VA + 0x40)
-    mov_r32_imm32(1, 0)
-    int80()
-
-    # 2. fd = open("/dev/urandom", O_RDONLY=0, 0) -> eax=5
-    mov_r32_imm32(0, 5)
-    mov_r32_imm32(3, DATA_VA + 0x00)
-    mov_r32_imm32(1, 0)
-    mov_r32_imm32(2, 0)
-    int80()
-    # read(fd, DATA_VA+0x48, 8)
-    emit(b"\x89\xC3")  # mov ebx, eax
-    mov_r32_imm32(0, 3)
-    mov_r32_imm32(1, DATA_VA + 0x48)
-    mov_r32_imm32(2, 8)
-    int80()
-    # close(fd)
-    mov_r32_imm32(0, 6)
-    int80()
-
-    # 3. Optional seed read: open("/tmp/seed.bin", O_RDONLY=0, 0)
-    mov_r32_imm32(0, 5)
-    mov_r32_imm32(3, DATA_VA + 0x10)
-    mov_r32_imm32(1, 0)
-    mov_r32_imm32(2, 0)
-    int80()
-    # test eax, eax; js skip_seed
-    emit(b"\x85\xC0\x78\x1A")  # js +26
-    emit(b"\x89\xC3")  # mov ebx, eax (2)
-    mov_r32_imm32(0, 3)  # (5)
-    mov_r32_imm32(1, DATA_VA + 0x50)  # (5)
-    mov_r32_imm32(2, 8)  # (5)
-    int80()  # (2)
-    mov_r32_imm32(0, 6)  # (5)
-    int80()  # (2) -> total 26 bytes!
-
-    # 4. Open /dev/fb0 -> esi = fd (O_RDWR=2)
-    mov_r32_imm32(0, 5)
-    mov_r32_imm32(3, DATA_VA + 0x30)
-    mov_r32_imm32(1, 2)
-    mov_r32_imm32(2, 0)
-    int80()
-    emit(b"\x89\xC6")  # mov esi, eax
-
-    # 5. Main frame loop: edi = iter counter
-    mov_r32_imm32(7, 0)  # xor/mov edi, 0
-    loop_off = len(code)
-
-    # inc edi; store [DATA_VA+0x58] = edi
-    emit(b"\x47")
-    mov_m32_r32(DATA_VA + 0x58, 7)
-
-    # Write 28-byte record to /tmp/out.bin (O_WRONLY|O_CREAT|O_TRUNC = 0x241, mode 0644)
-    mov_r32_imm32(0, 5)
-    mov_r32_imm32(3, DATA_VA + 0x20)
-    mov_r32_imm32(1, 0x241)
-    mov_r32_imm32(2, 0o644)
-    int80()
-    emit(b"\x89\xC3")  # mov ebx, eax
-    mov_r32_imm32(0, 4)
-    mov_r32_imm32(1, DATA_VA + 0x40)
-    mov_r32_imm32(2, 28)
-    int80()
-    mov_r32_imm32(0, 6)
-    int80()
-
-    # Fill 64 BGRA pixels at DATA_VA+0x80 with 0xFF000000 | ((edi*17 + tv_sec + seed[0]) & 0xFFFFFF)
-    mov_r32_m32(0, DATA_VA + 0x40)  # eax = tv_sec
-    emit(b"\x03\x05" + struct.pack("<I", DATA_VA + 0x50))  # add eax, [seed]
-    emit(b"\x01\xF8")  # add eax, edi
-    emit(b"\xC1\xE0\x04")  # shl eax, 4
-    emit(b"\x0D" + struct.pack("<I", 0xFF204060))  # or eax, 0xFF204060
-    # rep stosd using push edi / pop edi
-    emit(b"\x57")  # push edi
-    mov_r32_imm32(7, DATA_VA + 0x80)
-    mov_r32_imm32(1, 64)
-    emit(b"\xF3\xAB")  # rep stosd
-    emit(b"\x5F")  # pop edi
-
-    # lseek(esi, 0, SEEK_SET=0) -> eax=19
-    mov_r32_imm32(0, 19)
-    emit(b"\x89\xF3")  # mov ebx, esi
-    mov_r32_imm32(1, 0)
-    mov_r32_imm32(2, 0)
-    int80()
-    # write(esi, DATA_VA+0x80, 256)
-    mov_r32_imm32(0, 4)
-    emit(b"\x89\xF3")
-    mov_r32_imm32(1, DATA_VA + 0x80)
-    mov_r32_imm32(2, 256)
-    int80()
-
-    # nanosleep(DATA_VA+0x60, NULL) -> eax=162
-    mov_r32_imm32(0, 162)
-    mov_r32_imm32(3, DATA_VA + 0x60)
-    mov_r32_imm32(1, 0)
-    int80()
-
-    # jmp loop_off
-    rel = loop_off - (len(code) + 5)
-    emit(b"\xE9" + struct.pack("<i", rel))
-
-    # Assemble image (2 KiB total)
-    img = bytearray(0x800)
-    # ELF32 header (52 bytes)
+    assert 0x80 + len(code) <= data_off, f"code too large: {len(code)} > {data_off - 0x80}"
+    assert data_off + len(data) <= total_size, f"data too large: {len(data)}"
+    img = bytearray(total_size)
     ehdr = struct.pack(
         "<16sHHIIIIIHHHHHH",
         b"\x7fELF\x01\x01\x01" + b"\x00" * 9,
@@ -175,36 +40,456 @@ def build_elf() -> bytes:
         1,          # e_phnum
         0, 0, 0,
     )
-    # Single RWX PT_LOAD program header (32 bytes)
     phdr = struct.pack(
         "<IIIIIIII",
         1,          # PT_LOAD
         0,          # p_offset
         VADDR,      # p_vaddr
         VADDR,      # p_paddr
-        len(img),   # p_filesz
-        len(img),   # p_memsz
+        total_size, # p_filesz
+        total_size, # p_memsz
         7,          # PF_R | PF_W | PF_X
         0x1000,     # p_align
     )
     img[0:52] = ehdr
     img[52:84] = phdr
-    assert 0x80 + len(code) <= DATA_OFF
     img[0x80:0x80 + len(code)] = code
-
-    def put_str(off: int, s: bytes):
-        img[DATA_OFF + off:DATA_OFF + off + len(s)] = s
-
-    put_str(0x00, b"/dev/urandom\x00")
-    put_str(0x10, b"/tmp/seed.bin\x00")
-    put_str(0x20, b"/tmp/out.bin\x00")
-    put_str(0x30, b"/dev/fb0\x00")
-    struct.pack_into("<II", img, DATA_OFF + 0x60, 0, 16_000_000)  # 16 ms
+    img[data_off:data_off + len(data)] = data
     return bytes(img)
 
 
+class Asm32:
+    """Tiny relocatable x86-32 emitter for raw int 0x80 test ELFs."""
+
+    def __init__(self, base_va: int):
+        self.base_va = base_va
+        self.buf = bytearray()
+        self.labels = {}
+        self.fixups = []  # (offset_of_disp32, target_label)
+
+    def emit(self, b: bytes):
+        self.buf.extend(b)
+
+    def label(self, name: str):
+        self.labels[name] = len(self.buf)
+
+    def _rel32(self, target: str):
+        self.fixups.append((len(self.buf), target))
+        self.emit(b"\x00\x00\x00\x00")
+
+    def jmp(self, target: str):
+        self.emit(b"\xE9")
+        self._rel32(target)
+
+    def call(self, target: str):
+        self.emit(b"\xE8")
+        self._rel32(target)
+
+    def jcc(self, cc_byte: int, target: str):
+        # 0F <cc_byte> rel32: 0x84=je, 0x85=jne, 0x88=js, 0x89=jns, 0x8C=jl, 0x8E=jle
+        self.emit(bytes([0x0F, cc_byte]))
+        self._rel32(target)
+
+    def mov_r32_imm32(self, reg: int, val: int):
+        self.emit(bytes([0xB8 + reg]) + struct.pack("<I", val & 0xFFFFFFFF))
+
+    def mov_m32_r32(self, addr: int, reg: int):
+        self.emit(bytes([0x89, (reg << 3) | 5]) + struct.pack("<I", addr & 0xFFFFFFFF))
+
+    def mov_r32_m32(self, reg: int, addr: int):
+        self.emit(bytes([0x8B, (reg << 3) | 5]) + struct.pack("<I", addr & 0xFFFFFFFF))
+
+    def int80(self):
+        self.emit(b"\xCD\x80")
+
+    def finalize(self) -> bytes:
+        for off, target in self.fixups:
+            rel = self.labels[target] - (off + 4)
+            struct.pack_into("<i", self.buf, off, rel)
+        return bytes(self.buf)
+
+
+def build_elf() -> bytes:
+    data_off = 0x0400
+    data_va = VADDR + data_off
+    a = Asm32(VADDR + 0x80)
+
+    # 1. gettimeofday(data_va+0x40, NULL) -> eax=78
+    a.mov_r32_imm32(0, 78)
+    a.mov_r32_imm32(3, data_va + 0x40)
+    a.mov_r32_imm32(1, 0)
+    a.int80()
+
+    # 2. open("/dev/urandom", O_RDONLY=0, 0) -> read 8 bytes -> close
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, data_va + 0x00)
+    a.mov_r32_imm32(1, 0)
+    a.mov_r32_imm32(2, 0)
+    a.int80()
+    a.emit(b"\x89\xC3")  # mov ebx, eax
+    a.mov_r32_imm32(0, 3)
+    a.mov_r32_imm32(1, data_va + 0x48)
+    a.mov_r32_imm32(2, 8)
+    a.int80()
+    a.mov_r32_imm32(0, 6)
+    a.int80()
+
+    # 3. Optional seed read: /tmp/seed.bin -> data_va+0x50
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, data_va + 0x10)
+    a.mov_r32_imm32(1, 0)
+    a.mov_r32_imm32(2, 0)
+    a.int80()
+    a.emit(b"\x85\xC0")  # test eax, eax
+    a.jcc(0x88, "skip_seed")  # js skip_seed
+    a.emit(b"\x89\xC3")
+    a.mov_r32_imm32(0, 3)
+    a.mov_r32_imm32(1, data_va + 0x50)
+    a.mov_r32_imm32(2, 8)
+    a.int80()
+    a.mov_r32_imm32(0, 6)
+    a.int80()
+    a.label("skip_seed")
+
+    # 4. Open /dev/fb0 -> esi = fd (O_RDWR=2)
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, data_va + 0x30)
+    a.mov_r32_imm32(1, 2)
+    a.mov_r32_imm32(2, 0)
+    a.int80()
+    a.emit(b"\x89\xC6")  # mov esi, eax
+
+    # 5. Main frame loop: edi = iter counter
+    a.mov_r32_imm32(7, 0)
+    a.label("loop")
+    a.emit(b"\x47")  # inc edi
+    a.mov_m32_r32(data_va + 0x58, 7)
+
+    # Write 28-byte record to /tmp/out.bin
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, data_va + 0x20)
+    a.mov_r32_imm32(1, 0x241)
+    a.mov_r32_imm32(2, 0o644)
+    a.int80()
+    a.emit(b"\x89\xC3")
+    a.mov_r32_imm32(0, 4)
+    a.mov_r32_imm32(1, data_va + 0x40)
+    a.mov_r32_imm32(2, 28)
+    a.int80()
+    a.mov_r32_imm32(0, 6)
+    a.int80()
+
+    # Fill 64 BGRA pixels at data_va+0x80
+    a.mov_r32_m32(0, data_va + 0x40)
+    a.emit(b"\x03\x05" + struct.pack("<I", data_va + 0x50))  # add eax, [seed]
+    a.emit(b"\x01\xF8")  # add eax, edi
+    a.emit(b"\xC1\xE0\x04")  # shl eax, 4
+    a.emit(b"\x0D" + struct.pack("<I", 0xFF204060))
+    a.emit(b"\x57")  # push edi
+    a.mov_r32_imm32(7, data_va + 0x80)
+    a.mov_r32_imm32(1, 64)
+    a.emit(b"\xF3\xAB")  # rep stosd
+    a.emit(b"\x5F")  # pop edi
+
+    # lseek(esi, 0, 0) + write(esi, data_va+0x80, 256)
+    a.mov_r32_imm32(0, 19)
+    a.emit(b"\x89\xF3")
+    a.mov_r32_imm32(1, 0)
+    a.mov_r32_imm32(2, 0)
+    a.int80()
+    a.mov_r32_imm32(0, 4)
+    a.emit(b"\x89\xF3")
+    a.mov_r32_imm32(1, data_va + 0x80)
+    a.mov_r32_imm32(2, 256)
+    a.int80()
+
+    # nanosleep(16 ms)
+    a.mov_r32_imm32(0, 162)
+    a.mov_r32_imm32(3, data_va + 0x60)
+    a.mov_r32_imm32(1, 0)
+    a.int80()
+    a.jmp("loop")
+
+    data = bytearray(0x400)
+    for off, s in [
+        (0x00, b"/dev/urandom\x00"),
+        (0x10, b"/tmp/seed.bin\x00"),
+        (0x20, b"/tmp/out.bin\x00"),
+        (0x30, b"/dev/fb0\x00"),
+    ]:
+        data[off:off + len(s)] = s
+    struct.pack_into("<II", data, 0x60, 0, 16_000_000)
+    return pack_elf32(a.finalize(), bytes(data), data_off, 0x800)
+
+
+def build_wine_probe() -> bytes:
+    """Synthetic /bin/wine probe ELF: records cwd, argv[1], WINEDLLOVERRIDES,
+    symlinked C: lookup, layered rootfs override, companion DLL in system32,
+    relative target exe read, and patched user.reg to /tmp/probe.txt, writes
+    save_check.txt in cwd, and draws pixels to /dev/fb0."""
+    data_off = 0x0600
+    data_va = VADDR + data_off
+    data = bytearray(0x1000)
+    str_cursor = 0
+
+    def add_str(b: bytes) -> int:
+        nonlocal str_cursor
+        va = data_va + str_cursor
+        data[str_cursor:str_cursor + len(b)] = b
+        str_cursor += len(b)
+        return va
+
+    s_probe_out = add_str(b"/tmp/probe.txt\x00")
+    s_fb0 = add_str(b"/dev/fb0\x00")
+    s_save_name = add_str(b"save_check.txt\x00")
+    s_save_body = add_str(b"SAVED_IN_APP")
+    s_nl = add_str(b"\n\x00")
+    s_missing = add_str(b"MISSING\n\x00")
+    s_env_prefix = add_str(b"WINEDLLOVERRIDES=")
+    s_lbl_cwd = add_str(b"cwd=\x00")
+    s_lbl_arg1 = add_str(b"arg1=\x00")
+    s_lbl_env = add_str(b"env=\x00")
+    s_lbl_cbase = add_str(b"c_base=\x00")
+    s_lbl_ovr = add_str(b"override=\x00")
+    s_lbl_comp = add_str(b"comp=\x00")
+    s_lbl_exe = add_str(b"exe_hdr=\x00")
+    s_lbl_reg_b = add_str(b"---user.reg---\n\x00")
+    s_lbl_reg_e = add_str(b"\n---end---\n\x00")
+    s_path_cbase = add_str(b"/home/username/.wine/dosdevices/c:/windows/system32/base.txt\x00")
+    s_path_ovr = add_str(b"/home/username/.wine/drive_c/windows/system32/override.dll\x00")
+    s_path_comp = add_str(b"/home/username/.wine/drive_c/windows/system32/msvbvm60.dll\x00")
+    s_path_reg = add_str(b"/home/username/.wine/user.reg\x00")
+    assert str_cursor <= 0x400
+
+    v_saved_esp = data_va + 0x400
+    v_out_fd = data_va + 0x404
+    v_tmp_fd = data_va + 0x408
+    v_arg1_ptr = data_va + 0x40C
+    v_ts = data_va + 0x410
+    struct.pack_into("<II", data, 0x410, 0, 16_000_000)
+    v_cwd_buf = data_va + 0x500      # 256 bytes
+    v_read_buf = data_va + 0x600     # 1024 bytes
+    v_pix_buf = data_va + 0xA00      # 256 bytes
+
+    a = Asm32(VADDR + 0x80)
+
+    # Save initial Linux stack pointer (argc, argv..., NULL, envp...)
+    a.mov_m32_r32(v_saved_esp, 4)  # mov [v_saved_esp], esp
+
+    # Open /tmp/probe.txt for writing
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, s_probe_out)
+    a.mov_r32_imm32(1, 0x241)
+    a.mov_r32_imm32(2, 0o644)
+    a.int80()
+    a.mov_m32_r32(v_out_fd, 0)
+
+    # 1. cwd=<getcwd()>
+    a.mov_r32_imm32(6, s_lbl_cwd)
+    a.call("write_cstr")
+    a.mov_r32_imm32(0, 183)  # sys_getcwd
+    a.mov_r32_imm32(3, v_cwd_buf)
+    a.mov_r32_imm32(1, 255)
+    a.int80()
+    a.mov_r32_imm32(6, v_cwd_buf)
+    a.call("write_cstr")
+    a.mov_r32_imm32(6, s_nl)
+    a.call("write_cstr")
+
+    # 2. arg1=<argv[1]> (and save pointer in v_arg1_ptr)
+    a.mov_r32_imm32(6, s_lbl_arg1)
+    a.call("write_cstr")
+    a.mov_r32_m32(0, v_saved_esp)  # eax = initial esp
+    a.emit(b"\x83\x38\x02")        # cmp dword [eax], 2
+    a.jcc(0x8C, "no_arg1")         # jl no_arg1
+    a.emit(b"\x8B\x70\x08")        # mov esi, [eax+8] (argv[1])
+    a.mov_m32_r32(v_arg1_ptr, 6)
+    a.call("write_cstr")
+    a.mov_r32_imm32(6, s_nl)
+    a.call("write_cstr")
+    a.jmp("after_arg1")
+    a.label("no_arg1")
+    a.mov_r32_imm32(6, s_missing)
+    a.call("write_cstr")
+    a.label("after_arg1")
+
+    # 3. env=<WINEDLLOVERRIDES=...>
+    a.mov_r32_imm32(6, s_lbl_env)
+    a.call("write_cstr")
+    a.mov_r32_m32(0, v_saved_esp)        # eax = initial esp
+    a.emit(b"\x8B\x08")                  # mov ecx, [eax] (argc)
+    a.emit(b"\x8D\x5C\x88\x08")          # lea ebx, [eax + ecx*4 + 8] (envp)
+    a.label("env_loop")
+    a.emit(b"\x8B\x33")                  # mov esi, [ebx]
+    a.emit(b"\x85\xF6")                  # test esi, esi
+    a.jcc(0x84, "env_missing")           # je env_missing
+    a.emit(b"\x56")                      # push esi
+    a.mov_r32_imm32(7, s_env_prefix)     # mov edi, "WINEDLLOVERRIDES="
+    a.mov_r32_imm32(1, 17)               # mov ecx, 17
+    a.emit(b"\xFC\xF3\xA6")              # cld; repe cmpsb
+    a.emit(b"\x5E")                      # pop esi (preserves ZF)
+    a.jcc(0x84, "env_found")             # je env_found
+    a.emit(b"\x83\xC3\x04")              # add ebx, 4
+    a.jmp("env_loop")
+    a.label("env_found")
+    a.call("write_cstr")
+    a.mov_r32_imm32(6, s_nl)
+    a.call("write_cstr")
+    a.jmp("after_env")
+    a.label("env_missing")
+    a.mov_r32_imm32(6, s_missing)
+    a.call("write_cstr")
+    a.label("after_env")
+
+    # 4..7. File checks: dosdevices/c: symlink, layered override, companion DLL, relative argv[1]
+    a.mov_r32_imm32(6, s_lbl_cbase)
+    a.mov_r32_imm32(7, s_path_cbase)
+    a.call("dump_file")
+
+    a.mov_r32_imm32(6, s_lbl_ovr)
+    a.mov_r32_imm32(7, s_path_ovr)
+    a.call("dump_file")
+
+    a.mov_r32_imm32(6, s_lbl_comp)
+    a.mov_r32_imm32(7, s_path_comp)
+    a.call("dump_file")
+
+    a.mov_r32_m32(7, v_arg1_ptr)
+    a.emit(b"\x85\xFF")            # test edi, edi
+    a.jcc(0x84, "skip_exe_hdr")
+    a.mov_r32_imm32(6, s_lbl_exe)
+    a.call("dump_file")
+    a.label("skip_exe_hdr")
+
+    # 8. Dump /home/username/.wine/user.reg bounded by markers
+    a.mov_r32_imm32(6, s_lbl_reg_b)
+    a.mov_r32_imm32(7, s_path_reg)
+    a.call("dump_file")
+    a.mov_r32_imm32(6, s_lbl_reg_e)
+    a.call("write_cstr")
+
+    # Close /tmp/probe.txt
+    a.mov_r32_imm32(0, 6)
+    a.mov_r32_m32(3, v_out_fd)
+    a.int80()
+
+    # 9. Write save_check.txt in cwd (tests writable overlay inside mounted game dir)
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, s_save_name)
+    a.mov_r32_imm32(1, 0x241)
+    a.mov_r32_imm32(2, 0o644)
+    a.int80()
+    a.emit(b"\x85\xC0")
+    a.jcc(0x88, "skip_save")
+    a.emit(b"\x89\xC3")  # mov ebx, eax
+    a.mov_r32_imm32(0, 4)
+    a.mov_r32_imm32(1, s_save_body)
+    a.mov_r32_imm32(2, 12)
+    a.int80()
+    a.mov_r32_imm32(0, 6)
+    a.int80()
+    a.label("skip_save")
+
+    # 10. Open /dev/fb0 and run deterministic draw+sleep loop
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, s_fb0)
+    a.mov_r32_imm32(1, 2)
+    a.mov_r32_imm32(2, 0)
+    a.int80()
+    a.emit(b"\x89\xC6")  # mov esi, eax (fb0 fd)
+    a.mov_r32_imm32(7, 0)
+    a.label("fb_loop")
+    a.emit(b"\x47")      # inc edi
+    a.emit(b"\x89\xF8")  # mov eax, edi
+    a.emit(b"\xC1\xE0\x05")
+    a.emit(b"\x0D" + struct.pack("<I", 0xFF105090))
+    a.emit(b"\x57")
+    a.mov_r32_imm32(7, v_pix_buf)
+    a.mov_r32_imm32(1, 64)
+    a.emit(b"\xFC\xF3\xAB")  # cld; rep stosd
+    a.emit(b"\x5F")
+    a.mov_r32_imm32(0, 19)
+    a.emit(b"\x89\xF3")
+    a.mov_r32_imm32(1, 0)
+    a.mov_r32_imm32(2, 0)
+    a.int80()
+    a.mov_r32_imm32(0, 4)
+    a.emit(b"\x89\xF3")
+    a.mov_r32_imm32(1, v_pix_buf)
+    a.mov_r32_imm32(2, 256)
+    a.int80()
+    a.mov_r32_imm32(0, 162)
+    a.mov_r32_imm32(3, v_ts)
+    a.mov_r32_imm32(1, 0)
+    a.int80()
+    a.jmp("fb_loop")
+
+    # ---- Helper subroutines ----
+    # write_buf(ecx=ptr, edx=len)
+    a.label("write_buf")
+    a.mov_r32_imm32(0, 4)
+    a.mov_r32_m32(3, v_out_fd)
+    a.int80()
+    a.emit(b"\xC3")
+
+    # write_cstr(esi=cstr)
+    a.label("write_cstr")
+    a.emit(b"\x57")        # push edi
+    a.emit(b"\x89\xF7")    # mov edi, esi
+    a.emit(b"\x31\xC0")    # xor eax, eax
+    a.mov_r32_imm32(1, 0xFFFFFFFF)
+    a.emit(b"\xFC\xF2\xAE")  # cld; repne scasb
+    a.emit(b"\x29\xF7")    # sub edi, esi
+    a.emit(b"\x4F")        # dec edi
+    a.emit(b"\x89\xFA")    # mov edx, edi
+    a.emit(b"\x89\xF1")    # mov ecx, esi
+    a.emit(b"\x5F")        # pop edi
+    a.jmp("write_buf")
+
+    # dump_file(esi=label_cstr, edi=path_cstr)
+    a.label("dump_file")
+    a.emit(b"\x57")        # push edi (path)
+    a.call("write_cstr")   # writes label
+    a.emit(b"\x5B")        # pop ebx (path)
+    a.mov_r32_imm32(0, 5)  # open(path, O_RDONLY=0, 0)
+    a.mov_r32_imm32(1, 0)
+    a.mov_r32_imm32(2, 0)
+    a.int80()
+    a.emit(b"\x85\xC0")
+    a.jcc(0x88, "df_missing")
+    a.mov_m32_r32(v_tmp_fd, 0)
+    a.emit(b"\x89\xC3")    # mov ebx, eax
+    a.mov_r32_imm32(0, 3)  # read(fd, v_read_buf, 1020)
+    a.mov_r32_imm32(1, v_read_buf)
+    a.mov_r32_imm32(2, 1020)
+    a.int80()
+    a.emit(b"\x50")        # push eax (bytes read)
+    a.mov_r32_imm32(0, 6)  # close
+    a.mov_r32_m32(3, v_tmp_fd)
+    a.int80()
+    a.emit(b"\x5A")        # pop edx (bytes read)
+    a.emit(b"\x85\xD2")
+    a.jcc(0x8E, "df_nl")
+    a.mov_r32_imm32(1, v_read_buf)
+    a.call("write_buf")
+    a.label("df_nl")
+    a.mov_r32_imm32(6, s_nl)
+    a.jmp("write_cstr")
+    a.label("df_missing")
+    a.mov_r32_imm32(6, s_missing)
+    a.jmp("write_cstr")
+
+    return pack_elf32(a.finalize(), bytes(data), data_off, 0x1600)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("usage: gen-x86-elf.py <out.elf>")
-    with open(sys.argv[1], "wb") as f:
-        f.write(build_elf())
+    if len(sys.argv) == 3 and sys.argv[1] == "--wine-probe":
+        out_path = sys.argv[2]
+        blob = build_wine_probe()
+    elif len(sys.argv) == 2 and not sys.argv[1].startswith("-"):
+        out_path = sys.argv[1]
+        blob = build_elf()
+    else:
+        sys.exit("usage: gen-x86-elf.py [--wine-probe] <out.elf>")
+    with open(out_path, "wb") as f:
+        f.write(blob)

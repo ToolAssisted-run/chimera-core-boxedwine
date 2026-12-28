@@ -1,12 +1,13 @@
 diff --git a/include/platformBoxedwine.h b/include/platformBoxedwine.h
-index 7750c302..58025f3e 100644
+index 7750c302..81548ee0 100644
 --- a/include/platformBoxedwine.h
 +++ b/include/platformBoxedwine.h
-@@ -173,6 +173,15 @@ public:
+@@ -173,6 +173,16 @@ public:
      static int mkdir(const char* path);
      static int rmdir(const char* path);
      static int utime(const char* path, Utimbuf* times);
 +#ifdef CHIMERA_CORE
++    static U32 removeAll(const char* path);
 +    static S64 readFd(int fd, void* buf, size_t len);
 +    static S64 writeFd(int fd, const void* buf, size_t len);
 +    static S64 pwriteFd(int fd, const void* buf, size_t len, S64 offset);
@@ -18,7 +19,7 @@ index 7750c302..58025f3e 100644
  
      class ListNodeResult {
      public:
-@@ -229,6 +238,10 @@ private:
+@@ -229,6 +239,10 @@ private:
      static U64 getSystemTimeAsMicroSeconds();
      inline static std::chrono::steady_clock::time_point microCounterStart;
  
@@ -29,7 +30,7 @@ index 7750c302..58025f3e 100644
      static void startMicroCounter() {
          microCounterStart = std::chrono::steady_clock::now();
      }
-@@ -237,6 +250,7 @@ private:
+@@ -237,6 +251,7 @@ private:
          const auto elapsed = std::chrono::steady_clock::now() - microCounterStart;
          return std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
      }
@@ -38,7 +39,7 @@ index 7750c302..58025f3e 100644
  
  #include <string.h>
 diff --git a/source/io/fs.cpp b/source/io/fs.cpp
-index dd527d1b..0171eade 100644
+index dd527d1b..55162ee0 100644
 --- a/source/io/fs.cpp
 +++ b/source/io/fs.cpp
 @@ -549,8 +549,13 @@ void Fs::splitPath(const BString& path, std::vector<BString>& parts) {
@@ -55,6 +56,16 @@ index dd527d1b..0171eade 100644
          return result;
      }
      return 0;
+@@ -595,6 +600,9 @@ U32 Fs::deleteNativeFile(const BString& path) {
+ }
+ 
+ U32 Fs::deleteNativeDirAndAllFilesInDir(const BString& path) {
++#ifdef CHIMERA_CORE
++    return Platform::removeAll(path.c_str());
++#endif
+     std::error_code e; // will prevent it from throwing an error
+ #ifdef BOXEDWINE_MSVC
+     // remove_all appends child names itself. Even a short starting path needs
 diff --git a/source/io/fsfileopennode.cpp b/source/io/fsfileopennode.cpp
 index 9ca7ddfb..3f79a15d 100644
 --- a/source/io/fsfileopennode.cpp
@@ -234,6 +245,40 @@ index bda58a24..91feee5c 100644
          if (read != 0 || copied != zipInfo.length || closed != 0) {
              Platform::unlink(node->nativePath.c_str());
              return false;
+diff --git a/source/io/fszipopennode.cpp b/source/io/fszipopennode.cpp
+index 2b771c1c..c9abfc2b 100644
+--- a/source/io/fszipopennode.cpp
++++ b/source/io/fszipopennode.cpp
+@@ -65,7 +65,11 @@ S64 FsZipOpenNode::seek(S64 pos) {
+ void FsZipOpenNode::close() {
+     open = false;
+     if (directHandle != 0xFFFFFFFF) {
++#ifdef CHIMERA_CORE
++        Platform::closeFd(directHandle);
++#else
+         ::close(directHandle);
++#endif
+         directHandle = 0xFFFFFFFF;
+     }
+ }
+@@ -116,10 +120,17 @@ U32 FsZipOpenNode::readNative(U8* buffer, U32 len) {
+     }
+     len = (U32)std::min<U64>(std::min<U32>(len, 0x7ffff000), length() - pos);
+     if (directHandle != 0xFFFFFFFF) {
++#ifdef CHIMERA_CORE
++        if (Platform::seekFd(directHandle, (S64)(dataOffset + this->pos), SEEK_SET) < 0) {
++            return -K_EIO;
++        }
++        S32 read = (S32)Platform::readFd(directHandle, buffer, len);
++#else
+         if (lseek64(directHandle, dataOffset + this->pos, SEEK_SET) < 0) {
+             return -K_EIO;
+         }
+         S32 read = (S32)::read(directHandle, buffer, len);
++#endif
+         if (read <= 0) {
+             return -K_EIO;
+         }
 diff --git a/source/kernel/devs/devurandom.cpp b/source/kernel/devs/devurandom.cpp
 index 6c444202..84b51ec7 100644
 --- a/source/kernel/devs/devurandom.cpp
@@ -390,10 +435,21 @@ index 060eb078..83d9fede 100644
      pglFinish = pOSMesaGetProcAddress("glFinish");
      pglFlush = pOSMesaGetProcAddress("glFlush");
 diff --git a/source/sdl/startupArgs.cpp b/source/sdl/startupArgs.cpp
-index 6ddb0ff0..8d99cd4f 100644
+index 6ddb0ff0..d4681204 100644
 --- a/source/sdl/startupArgs.cpp
 +++ b/source/sdl/startupArgs.cpp
-@@ -1032,6 +1032,9 @@ bool StartUpArgs::apply() {
+@@ -1021,6 +1021,10 @@ bool StartUpArgs::apply() {
+         if (args.size() > 1 && (args[0] == "wine" || args[0].endsWith("/wine")) && !args[1].startsWith("-")) {
+             addDefaultEnvValue(envValues, "WINELOADERNOEXEC=1");
+         }
++#ifdef CHIMERA_CORE
++        extern void chimeraPreLaunchHook(BString& workingDir, std::vector<BString>& args, std::vector<BString>& envValues);
++        chimeraPreLaunchHook(this->workingDir, this->args, this->envValues);
++#endif
+         klog_nonewline("Launching ");
+         for (U32 i=0;i<this->args.size();i++) {
+             klog_nonewline_fmt("\"%s\" ", this->args[i].c_str());
+@@ -1032,6 +1036,9 @@ bool StartUpArgs::apply() {
              KThread* thread = process->startProcess(this->workingDir, this->args, this->envValues, this->userId, this->groupId, this->effectiveUserId, this->effectiveGroupId);
              result = thread != nullptr;
          }
@@ -403,3 +459,188 @@ index 6ddb0ff0..8d99cd4f 100644
          if (result) {
              if (!doMainLoop()) {
  #ifdef BOXEDWINE_LOCAL_SERVER
+diff --git a/source/util/bfile.cpp b/source/util/bfile.cpp
+index f674516f..f7dde90e 100644
+--- a/source/util/bfile.cpp
++++ b/source/util/bfile.cpp
+@@ -20,6 +20,143 @@
+ #include <cstdio>
+ #include UNISTD
+ 
++#ifdef CHIMERA_CORE
++#include <fcntl.h>
++
++U64 BReadFile::npos = (U64)-1;
++U64 BWriteFile::npos = (U64)-1;
++
++BReadFile::BReadFile() {}
++BReadFile::BReadFile(const char* pPath) { open(pPath); }
++BReadFile::BReadFile(BString path) { open(path.c_str()); }
++BReadFile::~BReadFile() { close(); }
++bool BReadFile::open(const char* pPath) {
++	if (isOpen()) return false;
++	fd = Platform::open(pPath, O_RDONLY | O_BINARY);
++	return fd >= 0;
++}
++bool BReadFile::open(BString path) { return open(path.c_str()); }
++bool BReadFile::isOpen() { return fd >= 0; }
++void BReadFile::close() {
++	if (fd >= 0) { Platform::closeFd(fd); fd = -1; }
++}
++BString BReadFile::readAll() {
++	if (!isOpen()) return BString::empty;
++	BString line;
++	char buf[4096];
++	for (;;) {
++		S64 n = Platform::readFd(fd, buf, sizeof(buf));
++		if (n <= 0) break;
++		line.append(buf, (int)n);
++	}
++	return line;
++}
++U32 BReadFile::read(char* buffer, U64 len) {
++	S64 n = Platform::readFd(fd, buffer, (size_t)len);
++	return n > 0 ? (U32)n : 0;
++}
++U32 BReadFile::read(S8* buffer, U64 len) { return read((char*)buffer, len); }
++U32 BReadFile::read(U8* buffer, U64 len) { return read((char*)buffer, len); }
++bool BReadFile::readLine(BString& line) {
++	char c = 0;
++	bool result = false;
++	line.removeAll();
++	while (read(c)) {
++		if (c == '\n') return true;
++		if (c == '\r') continue;
++		line.append(c);
++		result = true;
++	}
++	return result;
++}
++bool BReadFile::read(char& value) { return read(&value, 1) == 1; }
++bool BReadFile::read(U8& value) { return read(&value, 1) == 1; }
++bool BReadFile::read(S8& value) { return read(&value, 1) == 1; }
++bool BReadFile::read(U16& value) { return read((char*)&value, 2) == 2; }
++bool BReadFile::read(S16& value) { return read((char*)&value, 2) == 2; }
++bool BReadFile::read(U32& value) { return read((char*)&value, 4) == 4; }
++bool BReadFile::read(S32& value) { return read((char*)&value, 4) == 4; }
++U64 BReadFile::setPos(U64 pos) {
++	U64 cur = getPos();
++	return Platform::seekFd(fd, (S64)pos, SEEK_SET) >= 0 ? cur : npos;
++}
++U64 BReadFile::advance(U64 amount) {
++	U64 cur = getPos();
++	return Platform::seekFd(fd, (S64)amount, SEEK_CUR) >= 0 ? cur : npos;
++}
++U64 BReadFile::getPos() {
++	S64 p = Platform::seekFd(fd, 0, SEEK_CUR);
++	return p >= 0 ? (U64)p : npos;
++}
++U64 BReadFile::length() {
++	S64 cur = Platform::seekFd(fd, 0, SEEK_CUR);
++	S64 end = Platform::seekFd(fd, 0, SEEK_END);
++	if (cur >= 0) Platform::seekFd(fd, cur, SEEK_SET);
++	return end >= 0 ? (U64)end : 0;
++}
++
++BWriteFile::BWriteFile() {}
++BWriteFile::BWriteFile(const char* pPath, bool truncate) {
++	if (truncate) createNew(pPath); else createOrExisting(pPath);
++}
++BWriteFile::BWriteFile(BString path, bool truncate) {
++	if (truncate) createNew(path); else createOrExisting(path);
++}
++BWriteFile::~BWriteFile() { close(); }
++bool BWriteFile::createNew(const char* pPath) {
++	if (isOpen()) return false;
++	fd = Platform::open(pPath, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0666);
++	return fd >= 0;
++}
++bool BWriteFile::createNew(BString path) { return createNew(path.c_str()); }
++bool BWriteFile::createOrExisting(const char* pPath) {
++	if (isOpen()) return false;
++	if (Platform::access(pPath, 0) != -1) {
++		fd = Platform::open(pPath, O_RDWR | O_BINARY, 0666);
++	} else {
++		fd = Platform::open(pPath, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0666);
++	}
++	return fd >= 0;
++}
++bool BWriteFile::createOrExisting(BString path) { return createOrExisting(path.c_str()); }
++bool BWriteFile::isOpen() { return fd >= 0; }
++void BWriteFile::close() {
++	if (fd >= 0) { Platform::closeFd(fd); fd = -1; }
++}
++U32 BWriteFile::write(const char* buffer) { return write(buffer, (U32)strlen(buffer)); }
++U32 BWriteFile::write(const char* buffer, U32 len) {
++	S64 n = Platform::writeFd(fd, buffer, len);
++	return n > 0 ? (U32)n : 0;
++}
++U32 BWriteFile::write(const S8* buffer, U32 len) { return write((const char*)buffer, len); }
++U32 BWriteFile::write(const U8* buffer, U32 len) { return write((const char*)buffer, len); }
++U32 BWriteFile::write(BString buffer) { return write(buffer.c_str(), buffer.length()); }
++bool BWriteFile::write(U8 value) { return write((const char*)&value, 1) == 1; }
++bool BWriteFile::write(S8 value) { return write((const char*)&value, 1) == 1; }
++bool BWriteFile::write(U16 value) { return write((const char*)&value, 2) == 2; }
++bool BWriteFile::write(S16 value) { return write((const char*)&value, 2) == 2; }
++bool BWriteFile::write(U32 value) { return write((const char*)&value, 4) == 4; }
++bool BWriteFile::write(S32 value) { return write((const char*)&value, 4) == 4; }
++void BWriteFile::flush() {}
++U64 BWriteFile::setPos(U64 pos) {
++	U64 cur = getPos();
++	return Platform::seekFd(fd, (S64)pos, SEEK_SET) >= 0 ? cur : npos;
++}
++U64 BWriteFile::advance(U64 amount) {
++	U64 cur = getPos();
++	return Platform::seekFd(fd, (S64)amount, SEEK_CUR) >= 0 ? cur : npos;
++}
++U64 BWriteFile::getPos() {
++	S64 p = Platform::seekFd(fd, 0, SEEK_CUR);
++	return p >= 0 ? (U64)p : npos;
++}
++U64 BWriteFile::length() {
++	S64 cur = Platform::seekFd(fd, 0, SEEK_CUR);
++	S64 end = Platform::seekFd(fd, 0, SEEK_END);
++	if (cur >= 0) Platform::seekFd(fd, cur, SEEK_SET);
++	return end >= 0 ? (U64)end : 0;
++}
++#else
+ U64 BReadFile::npos = (U64)-1;
+ U64 BWriteFile::npos = (U64)-1;
+ 
+@@ -301,4 +438,5 @@ U64 BWriteFile::length() {
+ 	U64 size = std::ftell(file);
+ 	std::fseek(file, (U32)pos, SEEK_SET);
+ 	return size;
+-}
+\ No newline at end of file
++}
++#endif
+diff --git a/source/util/bfile.h b/source/util/bfile.h
+index c223e628..f3932f95 100644
+--- a/source/util/bfile.h
++++ b/source/util/bfile.h
+@@ -52,7 +52,11 @@ public:
+ 
+ 	static U64 npos;
+ private:
++#ifdef CHIMERA_CORE
++	int fd = -1;
++#else
+ 	std::FILE* file = nullptr;
++#endif
+ };
+ 
+ class BWriteFile {
+@@ -105,7 +109,11 @@ public:
+ 
+ 	static U64 npos;
+ private:
++#ifdef CHIMERA_CORE
++	int fd = -1;
++#else
+ 	std::FILE* file = nullptr;
++#endif
+ };
+ 
+ #endif
+\ No newline at end of file

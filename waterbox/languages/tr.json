@@ -16,6 +16,8 @@
 		"setting.bpp.about": "Emulated display color depth (8, 16, or 32 bits per pixel).",
 		"setting.cpu_mhz": "Virtual CPU Speed (MHz)",
 		"setting.cpu_mhz.about": "Controls the deterministic instruction budget executed per 60 Hz frame.",
+		"setting.dll_overrides": "Wine DLL Geçersiz Kılmaları",
+		"setting.dll_overrides.about": "İsteğe bağlı WINEDLLOVERRIDES dizesi (örneğin msvbvm60=n,b;comctl32=n,b). Oyunla birlikte eklenen .dll/.ocx dosyaları otomatik olarak native,builtin olarak kaydedilir.",
 		"setting.program": "Executable Inside Archive",
 		"setting.program.about": "Optional executable path to launch when the Game slot holds a .zip archive or CD-ROM image (for example, game.exe or setup.bat).",
 		"setting.renderer": "Video Renderer",
@@ -27,9 +29,9 @@
 		"setting.windows_version": "Windows Version",
 		"setting.windows_version.about": "Windows version reported to applications by Wine.",
 		"slot.game": "Program / Game",
-		"slot.game.help": "A Windows executable (.exe or .bat), a zipped Windows program folder (.zip), a CD-ROM image (.iso/.cue), or a standalone 32-bit x86 Linux ELF (.elf).",
+		"slot.game.help": "İsteğe bağlı .dll/.ocx dosyalarıyla bir Windows yürütülebilir dosyası (.exe veya .bat), sıkıştırılmış program klasörü (.zip), CD-ROM görüntüsü (.iso/.cue) veya 32-bit x86 Linux ELF (.elf).",
 		"slot.rootfs": "TinyCore + Wine Root Filesystem",
-		"slot.rootfs.help": "A BoxedWine TinyCore Linux + Wine root filesystem archive (.zip), required for running Windows .exe/.bat/CD-ROM titles.",
+		"slot.rootfs.help": "Sırayla katmanlanan bir veya daha fazla BoxedWine TinyCore Linux + Wine kök dosya sistemi ya da çevrimdışı çalışma zamanı arşivi (.zip). Windows programları için gereklidir.",
 		"slot.savedata": "Overlay Save Data",
 		"slot.savedata.help": "Optional overlay.zip exported via Emulator > Export Save Data, holding files created or modified by Wine and the game."
 	}

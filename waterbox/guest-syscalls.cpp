@@ -19,6 +19,12 @@ int rmdir(const char*) { errno = EROFS; return -1; }
 int unlink(const char*) { errno = EROFS; return -1; }
 int rename(const char*, const char*) { errno = EROFS; return -1; }
 int chmod(const char*, mode_t) { errno = EROFS; return -1; }
+int access(const char* path, int mode)
+{
+	if (mode & W_OK) { errno = EROFS; return -1; }
+	struct stat st;
+	return stat(path, &st);
+}
 
 int sched_getaffinity(pid_t, size_t cpusetsize, cpu_set_t* mask)
 {

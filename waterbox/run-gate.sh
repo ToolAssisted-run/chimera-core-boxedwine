@@ -117,13 +117,13 @@ else
 	report "turbo:invariant" FAIL "turbo=[$w_turbo] want=[$w_out]"
 fi
 
-# 7. Save-data overlay.zip import & export round-trip
+# 7. Save-data overlay.zip import & export round-trip (DEFLATE-compressed input)
 d_sd="$work/sd"
 mkdir -p "$d_sd" "$work/exp_sd"
 cp "$work/test.elf" "$d_sd/test.elf"
 python3 -c '
 import zipfile
-with zipfile.ZipFile("'"$d_sd/overlay.zip"'", "w", zipfile.ZIP_STORED) as z:
+with zipfile.ZipFile("'"$d_sd/overlay.zip"'", "w", zipfile.ZIP_DEFLATED) as z:
     z.writestr("tmp/seed.bin", b"CHIMERA!")
 '
 printf '{"game":["test.elf"],"savedata":["overlay.zip"]}' > "$d_sd/slots"
@@ -132,9 +132,132 @@ n_sd="$(run_nat "$d_sd" --frames 10)"
 w_sd="$(run_wbx "$d_sd" --frames 10 --export-save "$work/exp_sd")"
 seed_out="$(python3 -c 'import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); print(z.read("tmp/out.bin")[16:24].decode("ascii","replace"))' "$work/exp_sd/overlay.zip")"
 if [ "$n_sd" = "$w_sd" ] && cmp -s "$work/exp_n/overlay.zip" "$work/exp_w/overlay.zip" && [ "$seed_out" = "CHIMERA!" ]; then
-	report "savedata:overlay" PASS "overlay.zip imported (seed='CHIMERA!') and exported identically in native == sandbox"
+	report "savedata:overlay" PASS "deflated overlay.zip imported (seed='CHIMERA!') and exported identically in native == sandbox"
 else
 	report "savedata:overlay" FAIL "eq=$([ "$n_sd" = "$w_sd" ] && echo yes || echo no) seed=[$seed_out]"
+fi
+
+# 8. Wine launch: stacked rootfs layers (TinyCore + Wine depends.txt + runtime override),
+#    mounted game.zip with nested .exe + bundled DLL, companion msvbvm60.dll in game slot,
+#    intact dosdevices/c: symlink, windows_version user.reg patch, WINEDLLOVERRIDES merge,
+#    and copy-on-write inside the mounted game directory.
+python3 "$gen" --wine-probe "$work/wine-probe.elf"
+d_wine="$work/wine_zip"
+mkdir -p "$d_wine" "$work/exp_wine_n" "$work/exp_wine_w"
+python3 - "$work/wine-probe.elf" "$d_wine" <<'PY'
+import os, sys, zipfile
+probe = open(sys.argv[1], "rb").read()
+out = sys.argv[2]
+
+# Base layer (simulates TinyCore.zip with fullfills.txt)
+with zipfile.ZipFile(os.path.join(out, "tinycore.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("fullfills.txt", "tinycore.zip")
+    z.writestr("home/username/.wine/drive_c/windows/system32/base.txt", "FROM_TINYCORE")
+
+# Wine layer (depends on tinycore.zip; ships /bin/wine, dosdevices/c: symlink, user.reg, stub override.dll)
+with zipfile.ZipFile(os.path.join(out, "wine.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("depends.txt", "tinycore.zip")
+    z.writestr("bin/wine", probe)
+    z.writestr("home/username/.wine/dosdevices/c(_colon_).link", "../drive_c")
+    z.writestr("home/username/.wine/drive_c/windows/system32/override.dll", "WINE_BUILTIN_STUB")
+    z.writestr("home/username/.wine/user.reg", "WINE REGISTRY Version 2\n\n[Software\\\\Wine]\n\"Version\"=\"win98\"\n")
+
+# Extra offline runtime layer (simulates vbrun6.zip overriding a builtin DLL)
+with zipfile.ZipFile(os.path.join(out, "vbrun6.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("home/username/.wine/drive_c/windows/system32/override.dll", "FROM_RUNTIME_LAYER")
+
+# Compressed game archive with an uninstaller at root and the real game in a subdir + bundled DLL
+with zipfile.ZipFile(os.path.join(out, "game.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("unins000.exe", "UNINSTALLER")
+    z.writestr("SubApp/smbx.exe", "MZ_SMBX_TEST")
+    z.writestr("SubApp/bundled.dll", "BUNDLED_DLL")
+
+with open(os.path.join(out, "msvbvm60.dll"), "wb") as f:
+    f.write(b"COMPANION_VB6")
+PY
+# Deliberately list wine.zip BEFORE tinycore.zip and vbrun6.zip LAST to test dependency + override ordering
+printf '{"game":["msvbvm60.dll","game.zip"],"rootfs":["wine.zip","tinycore.zip","vbrun6.zip"]}' > "$d_wine/slots"
+printf '{"resolution":"320x240","windows_version":"winxp","dll_overrides":"oleaut32=n,b"}' > "$d_wine/settings"
+n_wine="$(run_nat "$d_wine" --frames 8 --export-save "$work/exp_wine_n")"
+w_wine="$(run_wbx "$d_wine" --frames 8 --export-save "$work/exp_wine_w")"
+w_wine_rr="$(run_wbx "$d_wine" --frames 8 --rerecord)"
+probe_check="$(python3 - "$work/exp_wine_w/overlay.zip" <<'PY'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+txt = z.read("tmp/probe.txt").decode("ascii", "replace")
+saved = z.read("home/username/.wine/drive_c/app/SubApp/save_check.txt").decode("ascii", "replace")
+errs = []
+def need(sub, label):
+    if sub not in txt:
+        errs.append(f"missing {label}")
+need("cwd=/home/username/.wine/drive_c/app/SubApp\n", "cwd")
+need("arg1=smbx.exe\n", "arg1")
+need("c_base=FROM_TINYCORE\n", "dosdevices/c: symlink")
+need("override=FROM_RUNTIME_LAYER\n", "runtime rootfs layer override")
+need("comp=COMPANION_VB6\n", "companion msvbvm60.dll in system32")
+need("exe_hdr=MZ_SMBX_TEST\n", "mounted game.zip exe")
+need('"Version"="winxp"', "windows_version user.reg patch")
+env_line = next((l for l in txt.splitlines() if l.startswith("env=")), "")
+for tok in ("bundled=n,b", "msvbvm60=n,b", "oleaut32=n,b"):
+    if tok not in env_line:
+        errs.append(f"env missing {tok} ({env_line})")
+if env_line.find("oleaut32=n,b") < env_line.find("msvbvm60=n,b"):
+    errs.append(f"user dll_overrides not last ({env_line})")
+if saved != "SAVED_IN_APP":
+    errs.append(f"save_check={saved!r}")
+print("OK" if not errs else "; ".join(errs))
+PY
+)"
+if [ -n "$w_wine" ] && [ "$n_wine" = "$w_wine" ] && [ "$w_wine_rr" = "$w_wine" ] && cmp -s "$work/exp_wine_n/overlay.zip" "$work/exp_wine_w/overlay.zip" && [ "$probe_check" = "OK" ]; then
+	report "wine:layers-and-zip" PASS "stacked rootfs, game.zip auto-exe, companion DLL, symlink c:, user.reg, WINEDLLOVERRIDES, rerecord all pass"
+else
+	report "wine:layers-and-zip" FAIL "eq=$([ "$n_wine" = "$w_wine" ] && echo yes || echo no) rr=$([ "$w_wine_rr" = "$w_wine" ] && echo yes || echo no) probe=[$probe_check]"
+fi
+
+# 9. Standalone .exe + companion DLL using firmware rootfs.zip fallback (empty rootfs slot)
+d_fw="$work/wine_fw"
+mkdir -p "$d_fw" "$work/exp_fw_n" "$work/exp_fw_w"
+python3 - "$work/wine-probe.elf" "$d_fw" <<'PY'
+import os, sys, zipfile
+probe = open(sys.argv[1], "rb").read()
+out = sys.argv[2]
+with zipfile.ZipFile(os.path.join(out, "rootfs.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("bin/wine", probe)
+    z.writestr("home/username/.wine/dosdevices/c(_colon_).link", "../drive_c")
+    z.writestr("home/username/.wine/drive_c/windows/system32/base.txt", "FROM_FW_ROOTFS")
+    z.writestr("home/username/.wine/user.reg", "WINE REGISTRY Version 2\n\n[Software\\\\Wine]\n\"Version\"=\"win98\"\n")
+with open(os.path.join(out, "demo.exe"), "wb") as f:
+    f.write(b"MZ_STANDALONE")
+with open(os.path.join(out, "msvbvm60.dll"), "wb") as f:
+    f.write(b"FW_COMPANION_VB6")
+PY
+printf '{"game":["demo.exe","msvbvm60.dll"]}' > "$d_fw/slots"
+printf '{"resolution":"320x240","windows_version":"win7"}' > "$d_fw/settings"
+n_fw="$(run_nat "$d_fw" --frames 6 --export-save "$work/exp_fw_n")"
+w_fw="$(run_wbx "$d_fw" --frames 6 --export-save "$work/exp_fw_w")"
+fw_check="$(python3 - "$work/exp_fw_w/overlay.zip" <<'PY'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+txt = z.read("tmp/probe.txt").decode("ascii", "replace")
+errs = []
+for sub, label in [
+    ("cwd=/home/username/.wine/drive_c/app\n", "cwd"),
+    ("arg1=demo.exe\n", "arg1"),
+    ("c_base=FROM_FW_ROOTFS\n", "dosdevices/c: symlink"),
+    ("comp=FW_COMPANION_VB6\n", "companion DLL"),
+    ("exe_hdr=MZ_STANDALONE\n", "staged exe"),
+    ('"Version"="win7"', "windows_version win7"),
+    ("msvbvm60=n,b", "auto WINEDLLOVERRIDES"),
+]:
+    if sub not in txt:
+        errs.append(f"missing {label}")
+print("OK" if not errs else "; ".join(errs))
+PY
+)"
+if [ -n "$w_fw" ] && [ "$n_fw" = "$w_fw" ] && cmp -s "$work/exp_fw_n/overlay.zip" "$work/exp_fw_w/overlay.zip" && [ "$fw_check" = "OK" ]; then
+	report "wine:exe-and-fw" PASS "standalone .exe + companion DLL + rootfs.zip firmware fallback pass identically"
+else
+	report "wine:exe-and-fw" FAIL "eq=$([ "$n_fw" = "$w_fw" ] && echo yes || echo no) probe=[$fw_check]"
 fi
 
 echo
