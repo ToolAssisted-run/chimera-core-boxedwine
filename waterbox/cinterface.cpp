@@ -171,6 +171,7 @@ static bool g_running = false;
 static uint64_t g_frameCount = 0;
 static uint32_t g_cpuMhz = 500;
 static std::string g_winVer = "win98";
+static std::string g_d3dRenderer = "gdi";
 static std::string g_autoDllOverrides;
 static std::string g_userDllOverrides;
 static uint8_t g_btnNow[NUM_BUTTONS] = {};
@@ -256,8 +257,8 @@ static bool isPrimaryLaunchExt(const std::string& p) {
 	       endsWithCI(p, ".bin");
 }
 
-static void patchWineUserRegVersion(const std::string& version) {
-	if (version.empty()) return;
+static void patchWineUserRegKey(const std::string& section, const std::string& key, const std::string& value) {
+	if (section.empty() || key.empty() || value.empty()) return;
 	std::shared_ptr<FsNode> node = Fs::getNodeFromLocalPath(B(""), B("/home/username/.wine/user.reg"), true);
 	if (!node) return;
 	FsOpenNode* openNode = node->open(K_O_RDONLY);
@@ -271,10 +272,9 @@ static void patchWineUserRegVersion(const std::string& version) {
 	openNode->close();
 	FsOpenNode::destroy(openNode);
 
-	const std::string section = "[Software\\\\Wine]";
 	const std::string sectionLower = toLowerStr(section);
-	const std::string keyPrefix = "\"version\"=";
-	const std::string entry = "\"Version\"=\"" + version + "\"";
+	const std::string keyPrefix = "\"" + toLowerStr(key) + "\"=";
+	const std::string entry = "\"" + key + "\"=\"" + value + "\"";
 	size_t insertAt = std::string::npos;
 	bool inSection = false;
 	bool replaced = false;
@@ -324,7 +324,8 @@ static void patchWineUserRegVersion(const std::string& version) {
 }
 
 void chimeraPreLaunchHook(BString&, std::vector<BString>&, std::vector<BString>& envValues) {
-	patchWineUserRegVersion(g_winVer);
+	patchWineUserRegKey("[Software\\\\Wine]", "Version", g_winVer);
+	patchWineUserRegKey("[Software\\\\Wine\\\\Direct3D]", "renderer", g_d3dRenderer);
 
 	std::string combined = g_autoDllOverrides;
 	appendDllOverride(combined, g_userDllOverrides);
@@ -378,6 +379,7 @@ int Init() {
 	g_running = false;
 	g_frameCount = 0;
 	g_winVer = "win98";
+	g_d3dRenderer = "gdi";
 	g_autoDllOverrides.clear();
 	g_userDllOverrides.clear();
 	memset(g_btnNow, 0, sizeof(g_btnNow));
@@ -393,7 +395,7 @@ int Init() {
 
 	std::string resolution = "640x480";
 	std::string bppStr = "32";
-	std::string renderer = "gdi";
+	std::string renderer = "osmesa";
 	std::string winVer = "win98";
 	std::string program;
 	std::string arguments;
@@ -505,9 +507,13 @@ int Init() {
 #ifdef BOXEDWINE_OPENGL_OSMESA
 		argvStr.push_back("-opengl");
 		argvStr.push_back("osmesa");
+		g_d3dRenderer = "gl";
 #else
 		fprintf(stderr, "boxedwine: software OpenGL (OSMesa) is not built into this package; using GDI\n");
+		g_d3dRenderer = "gdi";
 #endif
+	} else {
+		g_d3dRenderer = "gdi";
 	}
 	std::vector<std::string> orderedRootfs = orderRootfsZips(rootfsPaths);
 	for (const auto& rp : orderedRootfs) {

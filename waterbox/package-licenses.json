@@ -2,7 +2,7 @@
   "package": "boxedwine",
   "effectiveTerms": "GPL-2.0-or-later, with MIT, BSD-3-Clause, and Zlib components",
   "commercialUse": "allowed under the GPL",
-  "note": "The core is BoxedWine (GPL-2.0-or-later) built in single-threaded x86 interpreter mode with this repository's patches and Chimera integration (GPL-2.0-or-later), bundled zlib/minizip (Zlib), Berkeley SoftFloat (BSD-3-Clause), libudfread (LGPL-2.1-or-later), and optional Mesa softpipe/OSMesa (MIT). No TinyCore Linux image, Wine binaries, or Windows software are included.",
+  "note": "The core is BoxedWine (GPL-2.0-or-later) built in single-threaded x86 interpreter mode with this repository's patches and Chimera integration (GPL-2.0-or-later), bundled zlib/minizip (Zlib), Berkeley SoftFloat (BSD-3-Clause), libudfread (LGPL-2.1-or-later), and static Mesa 24.0.9 softpipe/OSMesa (MIT). No TinyCore Linux image, Wine binaries, or Windows software are included.",
   "components": [
     {
       "name": "chimera-core-boxedwine (integration and patches)",
@@ -19,6 +19,13 @@
       "commit": "{submodule:extern/boxedwine}",
       "file": "extern/boxedwine/license.txt",
       "sourceUrl": "https://github.com/danoon2/Boxedwine/archive/{commit}.tar.gz"
+    },
+    {
+      "name": "Mesa (softpipe and OSMesa, 24.0.9)",
+      "license": "MIT",
+      "url": "https://www.mesa3d.org/",
+      "file": "waterbox/mesa-LICENSE.txt",
+      "sourceUrl": "https://archive.mesa3d.org/mesa-24.0.9.tar.xz"
     },
     {
       "name": "Berkeley SoftFloat (vendored in BoxedWine)",

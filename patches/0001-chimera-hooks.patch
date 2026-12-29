@@ -543,11 +543,33 @@ index 62000795..a87f0ab7 100644
      }
      SYS_LOG(SYSCALL_SYSTEM, cpu, " result=%d\n", count);
      return count;
+diff --git a/source/opengl/glcommon.cpp b/source/opengl/glcommon.cpp
+index cfd50314..126f5451 100644
+--- a/source/opengl/glcommon.cpp
++++ b/source/opengl/glcommon.cpp
+@@ -2621,7 +2621,7 @@ static bool useThreadWebGLCanvas() {
+ }
+ #endif
+ 
+-#if defined(BOXEDWINE_OPENGL) && defined(__EMSCRIPTEN__)
++#if defined(BOXEDWINE_OPENGL) && (defined(__EMSCRIPTEN__) || (defined(CHIMERA_CORE) && !defined(BOXEDWINE_MULTI_THREADED)))
+ static bool isThreadWebGLControlCallback(U32 index) {
+     switch (index) {
+     case kXCreateContext:
+@@ -2715,7 +2715,7 @@ static bool glCanRunOnCurrentThread(U32 index) {
+ #endif
+ 
+ static void callOpenGLWithCurrentContext(CPU* cpu, U32 index) {
+-#if defined(BOXEDWINE_OPENGL) && defined(__EMSCRIPTEN__)
++#if defined(BOXEDWINE_OPENGL) && (defined(__EMSCRIPTEN__) || (defined(CHIMERA_CORE) && !defined(BOXEDWINE_MULTI_THREADED)))
+ #ifdef BOXEDWINE_MULTI_THREADED
+     if (isMainthread()) {
+ #endif
 diff --git a/source/opengl/osmesa/osmesa.cpp b/source/opengl/osmesa/osmesa.cpp
-index 060eb078..83d9fede 100644
+index 060eb078..64bb06af 100644
 --- a/source/opengl/osmesa/osmesa.cpp
 +++ b/source/opengl/osmesa/osmesa.cpp
-@@ -19,7 +19,9 @@
+@@ -19,15 +19,19 @@
  
  #ifdef BOXEDWINE_OPENGL_OSMESA
  #include <SDL3/SDL_opengl.h>
@@ -557,7 +579,164 @@ index 060eb078..83d9fede 100644
  #include "../glcommon.h"
  
  #include <stdio.h>
-@@ -402,7 +404,23 @@ static void* pDLL;
+ #include "knativesystem.h"
+ #include "osmesa.h"
+ #include "../../x11/x11.h"
++#ifdef CHIMERA_STATIC_OSMESA
++#include <GL/osmesa.h>
++#else
+ #include "../../../lib/mesa/include/osmesa.h"
+-
+ #ifdef BOXEDWINE_MSVC
+ #define LIBRARY_NAME "osmesa.dll"
+ #elif defined (__APPLE__)
+@@ -35,6 +39,7 @@
+ #else
+ #define LIBRARY_NAME Name needs to be set for this platform
+ #endif
++#endif
+ 
+ class MesaOpenGlContext {
+ public:
+@@ -58,10 +63,13 @@ public:
+     U32 glCreateContext(KThread* thread, const std::shared_ptr<GLPixelFormat>& pixelFormat, int major, int minor, int profile, int flags, U32 sharedContext) override;
+     void glDestroyContext(KThread* thread, U32 contextId) override;
+     bool glMakeCurrent(KThread* thread, const std::shared_ptr<XDrawable>& d, U32 contextId) override;
++    bool glRestoreCurrentContext(KThread* thread) override;
+     void glSwapBuffers(KThread* thread, const std::shared_ptr<XDrawable>& d) override;
+     void glCreateWindow(KThread* thread, const std::shared_ptr<XWindow>& wnd, const CLXFBConfigPtr& cfg) override;
+     void glDestroyWindow(KThread* thread, const std::shared_ptr<XWindow>& wnd) override;
+     void glResizeWindow(const std::shared_ptr<XWindow>& wnd) override;
++    bool glCreatePbuffer(KThread* thread, const std::shared_ptr<XDrawable>& pbuffer, const CLXFBConfigPtr& cfg) override { return true; }
++    void glDestroyPbuffer(KThread* thread, const std::shared_ptr<XDrawable>& pbuffer) override {}
+     bool isActive() override;
+     bool presentedSinceLastCheck() override;
+ 
+@@ -72,6 +80,7 @@ public:
+ 
+     U32 lastUpdateTime = 0;
+     bool presented = false;
++    U32 activeContextId = 0;
+ 
+     static BOXEDWINE_MUTEX contextMutex;
+     static U32 nextId;
+@@ -106,6 +115,11 @@ static fn_OSMesaGetProcAddress pOSMesaGetProcAddress;
+ #include "../../sdl/startupArgs.h"
+ 
+ bool KOpenGLMesa::glMakeCurrent(KThread* thread, const std::shared_ptr<XDrawable>& d, U32 contextId) {
++    if (!contextId || !d) {
++        pOSMesaMakeCurrent(nullptr, nullptr, 0, 0, 0);
++        activeContextId = 0;
++        return true;
++    }
+     MesaOpenGlContextPtr context;
+ 
+     {
+@@ -116,31 +130,48 @@ bool KOpenGLMesa::glMakeCurrent(KThread* thread, const std::shared_ptr<XDrawable
+         return false;
+     }
+     context->drawable = d;
+-    if (!d) {
+-        return true;
+-    }
++    U32 w = d->width() ? d->width() : 1;
++    U32 h = d->height() ? d->height() : 1;
+     U32 len = d->getBytesPerLine() * d->height();
+-    if (context->bufferSize != len) {
++    U32 minLen = w * h * 4;
++    if (len < minLen) len = minLen;
++    if (context->bufferSize < len) {
+         delete[] context->buffer;
+         context->buffer = new U8[len];
+         context->bufferSize = len;
+     }
+-    context->width = d->width();
+-    context->height = d->height();
+-    if (pOSMesaMakeCurrent(context->context, context->buffer, d->getBitsPerPixel()==16 ? GL_UNSIGNED_SHORT_5_6_5 : GL_UNSIGNED_BYTE, d->width(), d->height())) {
++    context->width = w;
++    context->height = h;
++    if (pOSMesaMakeCurrent(context->context, context->buffer, d->getBitsPerPixel()==16 ? GL_UNSIGNED_SHORT_5_6_5 : GL_UNSIGNED_BYTE, w, h)) {
+         pOSMesaPixelStore(OSMESA_Y_UP, 0);
+-
++        activeContextId = contextId;
+         return true;
+     }
+ 
+     return false;
+ }
+ 
++bool KOpenGLMesa::glRestoreCurrentContext(KThread* thread) {
++    if (!thread || !thread->currentContext) return true;
++    if (activeContextId == thread->currentContext) return true;
++    MesaOpenGlContextPtr context;
++    {
++        BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(contextMutex);
++        context = contextsById.get(thread->currentContext);
++    }
++    if (!context || !context->drawable) return false;
++    return glMakeCurrent(thread, context->drawable, thread->currentContext);
++}
++
+ void KOpenGLMesa::glDestroyContext(KThread* thread, U32 contextId) {
+     BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(contextMutex);
+     MesaOpenGlContextPtr context = contextsById.get(contextId);
+ 
+     if (context) {
++        if (activeContextId == contextId) {
++            pOSMesaMakeCurrent(nullptr, nullptr, 0, 0, 0);
++            activeContextId = 0;
++        }
+         pOSMesaDestroyContext(context->context);
+     }
+     contextsById.remove(contextId);
+@@ -180,7 +211,7 @@ U32 KOpenGLMesa::glCreateContext(KThread* thread, const std::shared_ptr<GLPixelF
+     attribs[n++] = pixelFormat->pf.cAccumRedBits;
+     if (profile && !(profile & BOXEDWINE_GL_PROFILE_ES)) {
+         attribs[n++] = OSMESA_PROFILE;
+-        attribs[n++] = OSMESA_CORE_PROFILE;
++        attribs[n++] = (profile & 1) ? OSMESA_CORE_PROFILE : OSMESA_COMPAT_PROFILE;
+     }
+     if (major) {
+         attribs[n++] = OSMESA_CONTEXT_MAJOR_VERSION;
+@@ -210,13 +241,16 @@ void KOpenGLMesa::glSwapBuffers(KThread* thread, const std::shared_ptr<XDrawable
+         BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(gl->contextMutex);
+         context = gl->contextsById.get(thread->currentContext);
+     }
+-    if (context) {
++    if (context && d) {
+         if (context->width != d->width() || context->height != d->height()) {
+             glMakeCurrent(thread, d, thread->currentContext);
+         } else {
+             d->lockData();
+-            if (d->getDataSize() >= context->bufferSize) {
+-                memcpy(d->getData(), context->buffer, context->bufferSize);
++            U32 copyBytes = d->getBytesPerLine() * d->height();
++            if (copyBytes > d->getDataSize()) copyBytes = d->getDataSize();
++            if (copyBytes > context->bufferSize) copyBytes = context->bufferSize;
++            if (copyBytes > 0) {
++                memcpy(d->getData(), context->buffer, copyBytes);
+             }
+             d->unlockData();
+             d->setDirty();
+@@ -354,6 +388,9 @@ static bool found = false;
+ static bool isAvailableInitialized = false;
+ 
+ bool OsMesaGL::isAvailable() {
++#ifdef CHIMERA_STATIC_OSMESA
++    return true;
++#else
+     if (!isAvailableInitialized) {
+         isAvailableInitialized = true;
+         BString libPath = KSystem::exePath + LIBRARY_NAME;
+@@ -364,6 +401,7 @@ bool OsMesaGL::isAvailable() {
+         }
+     }
+     return found;
++#endif
+ }
+ 
+ // GLAPI void APIENTRY glFinish( void ) {
+@@ -402,7 +440,23 @@ static void* pDLL;
  #undef GL_EXT_FUNCTION
  #define GL_EXT_FUNCTION(func, RET, PARAMS) ext_gl##func = (gl##func##_func)pOSMesaGetProcAddress("gl" #func);
  
@@ -581,14 +760,19 @@ index 060eb078..83d9fede 100644
      if (!pDLL) {
          BString libPath = KSystem::exePath + LIBRARY_NAME;
          pDLL = SDL_LoadObject(LIBRARY_NAME);
-@@ -419,6 +437,7 @@ static void initMesaOpenGL() {
+@@ -419,9 +473,10 @@ static void initMesaOpenGL() {
      pOSMesaCreateContextAttribs = (fn_OSMesaCreateContextAttribs)SDL_LoadFunction(pDLL, "OSMesaCreateContextAttribs");
      pOSMesaDestroyContext = (fn_OSMesaDestroyContext)SDL_LoadFunction(pDLL, "OSMesaDestroyContext");
      pOSMesaPixelStore = (fn_OSMesaPixelStore)SDL_LoadFunction(pDLL, "OSMesaPixelStore");
 +#endif
  
-     pglFinish = pOSMesaGetProcAddress("glFinish");
-     pglFlush = pOSMesaGetProcAddress("glFlush");
+-    pglFinish = pOSMesaGetProcAddress("glFinish");
+-    pglFlush = pOSMesaGetProcAddress("glFlush");
++    pglFinish = (fn_glFinish)pOSMesaGetProcAddress("glFinish");
++    pglFlush = (fn_glFlush)pOSMesaGetProcAddress("glFlush");
+ #include "../glfunctions.h"
+ 
+     int99Callback[Finish] = osmesa_glFinish;
 diff --git a/source/sdl/startupArgs.cpp b/source/sdl/startupArgs.cpp
 index 6ddb0ff0..d4681204 100644
 --- a/source/sdl/startupArgs.cpp
@@ -799,3 +983,41 @@ index c223e628..f3932f95 100644
  
  #endif
 \ No newline at end of file
+diff --git a/source/x11/xserver.cpp b/source/x11/xserver.cpp
+index 5a0204c7..190da667 100644
+--- a/source/x11/xserver.cpp
++++ b/source/x11/xserver.cpp
+@@ -1597,7 +1597,7 @@ void XServer::initVisuals() {
+ 	 
+ #ifdef BOXEDWINE_OPENGL_OSMESA
+     if (KSystem::openglLib == "osmesa") {
+-        OsMesaGL::iterateFormats([this, &vis32, &vis16, &vis8](const GLPixelFormatPtr& format) {
++        OsMesaGL::iterateFormats([this, &vis32, &vis24, &vis16, &vis8](const GLPixelFormatPtr& format) {
+             PixelFormat* pf = &format->pf;
+ 
+             U32 rMask = ((1 << pf->cRedBits) - 1) << pf->cRedShift;
+@@ -1612,6 +1612,10 @@ void XServer::initVisuals() {
+                 vis32->ext_data = format->id;
+                 cfg->visualId = vis32->visualid;
+                 vis32 = nullptr;
++            } else if (vis24 && rMask == vis24->red_mask && gMask == vis24->green_mask && bMask == vis24->blue_mask && depth == (U32)vis24->bits_per_rgb) {
++                vis24->ext_data = format->id;
++                cfg->visualId = vis24->visualid;
++                vis24 = nullptr;
+             } else if (vis16 && rMask == vis16->red_mask && gMask == vis16->green_mask && bMask == vis16->blue_mask && depth == (U32)vis16->bits_per_rgb) {
+                 vis16->ext_data = format->id;
+                 cfg->visualId = vis16->visualid;
+@@ -1627,9 +1631,12 @@ void XServer::initVisuals() {
+             cfg->glPixelFormat = format;
+             cfg->depth = format->pf.cColorBits;
+             fbConfigById.set(cfg->fbId, cfg);
++            if (format->id & PIXEL_FORMAT_NATIVE_INDEX_MASK) {
++                fbNativeConfigsSorted.push_back(cfg);
++            }
+         });
+         return;
+-    } else
++    }
+ #endif
+ 
+ #ifdef BOXEDWINE_OPENGL_SDL

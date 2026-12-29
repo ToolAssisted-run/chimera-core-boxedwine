@@ -548,6 +548,104 @@ def build_wine_probe() -> bytes:
     return pack_elf32(a.finalize(), bytes(data), data_off, 0x1600)
 
 
+def build_gl_probe() -> bytes:
+    """Synthetic /bin/wine probe ELF that queries BoxedWine's int 0x99 OpenGL
+    dispatch (kGlProcAddressAvailable = 3139) for glClearColor, glGenFramebuffers,
+    and a bogus name, and dumps both results and /home/username/.wine/user.reg
+    into /tmp/glprobe.txt."""
+    K_GL_PROC_AVAILABLE = 3139
+    data_off = 0x0400
+    data_va = VADDR + data_off
+    data = bytearray(0x1000)
+    pos = 0
+
+    def add_str(b: bytes) -> int:
+        nonlocal pos
+        addr = data_va + pos
+        data[pos:pos + len(b) + 1] = b + b"\x00"
+        pos += len(b) + 1
+        return addr
+
+    s_out = add_str(b"/tmp/glprobe.txt")
+    s_ureg = add_str(b"/home/username/.wine/user.reg")
+    s_clear = add_str(b"glClearColor")
+    s_fbo = add_str(b"glGenFramebuffers")
+    s_bogus = add_str(b"glNonexistentChimeraFunc")
+    s_res = data_va + 0x200
+    # Template: "clear=0\nfbo=0\nbogus=0\n"
+    tmpl = b"clear=0\nfbo=0\nbogus=0\n"
+    data[0x200:0x200 + len(tmpl)] = tmpl
+    v_fd = data_va + 0x240
+    v_ts = data_va + 0x250
+    v_buf = data_va + 0x300
+    struct.pack_into("<II", data, 0x250, 0, 16_000_000)
+
+    a = Asm32(VADDR + 0x80)
+
+    def probe_proc(str_va: int, dst_byte_va: int) -> None:
+        # push str_va; push 0; xor eax, eax; int 0x99; .long 3139; add esp, 8
+        a.emit(b"\x68" + struct.pack("<I", str_va))
+        a.emit(b"\x6A\x00")
+        a.emit(b"\x31\xC0")
+        a.emit(b"\xCD\x99" + struct.pack("<I", K_GL_PROC_AVAILABLE))
+        a.emit(b"\x83\xC4\x08")
+        a.emit(b"\x83\xC0\x30")  # add eax, '0'
+        a.emit(b"\xA2" + struct.pack("<I", dst_byte_va))  # mov [dst], al
+
+    probe_proc(s_clear, s_res + 6)
+    probe_proc(s_fbo, s_res + 12)
+    probe_proc(s_bogus, s_res + 20)
+
+    # open("/tmp/glprobe.txt", O_WRONLY|O_CREAT|O_TRUNC, 0644)
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, s_out)
+    a.mov_r32_imm32(1, 0x241)
+    a.mov_r32_imm32(2, 0o644)
+    a.int80()
+    a.mov_m32_r32(v_fd, 0)
+    a.emit(b"\x89\xC3")  # mov ebx, eax
+    a.mov_r32_imm32(0, 4)
+    a.mov_r32_imm32(1, s_res)
+    a.mov_r32_imm32(2, len(tmpl))
+    a.int80()
+
+    # Append /home/username/.wine/user.reg if present
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, s_ureg)
+    a.mov_r32_imm32(1, 0)
+    a.mov_r32_imm32(2, 0)
+    a.int80()
+    a.emit(b"\x85\xC0")
+    a.jcc(0x88, "done_reg")
+    a.emit(b"\x89\xC3")
+    a.mov_r32_imm32(0, 3)
+    a.mov_r32_imm32(1, v_buf)
+    a.mov_r32_imm32(2, 1024)
+    a.int80()
+    a.emit(b"\x50")
+    a.mov_r32_imm32(0, 6)
+    a.int80()
+    a.emit(b"\x5A")
+    a.emit(b"\x85\xD2")
+    a.jcc(0x8E, "done_reg")
+    a.mov_r32_m32(3, v_fd)
+    a.mov_r32_imm32(0, 4)
+    a.mov_r32_imm32(1, v_buf)
+    a.int80()
+    a.label("done_reg")
+    a.mov_r32_m32(3, v_fd)
+    a.mov_r32_imm32(0, 6)
+    a.int80()
+
+    a.label("sleep_loop")
+    a.mov_r32_imm32(0, 162)
+    a.mov_r32_imm32(3, v_ts)
+    a.mov_r32_imm32(1, 0)
+    a.int80()
+    a.jmp("sleep_loop")
+    return pack_elf32(a.finalize(), bytes(data), data_off, 0x1500)
+
+
 def build_cpu_burn() -> bytes:
     """Tight 32-bit x86 CPU loop with zero syscalls, for verifying the per-frame
     virtual MHz instruction budget."""
@@ -567,6 +665,9 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--wine-probe":
         out_path = sys.argv[2]
         blob = build_wine_probe()
+    elif len(sys.argv) == 3 and sys.argv[1] == "--gl-probe":
+        out_path = sys.argv[2]
+        blob = build_gl_probe()
     elif len(sys.argv) == 3 and sys.argv[1] == "--cpu-burn":
         out_path = sys.argv[2]
         blob = build_cpu_burn()
@@ -574,6 +675,6 @@ if __name__ == "__main__":
         out_path = sys.argv[1]
         blob = build_elf()
     else:
-        sys.exit("usage: gen-x86-elf.py [--wine-probe|--cpu-burn] <out.elf>")
+        sys.exit("usage: gen-x86-elf.py [--wine-probe|--gl-probe|--cpu-burn] <out.elf>")
     with open(out_path, "wb") as f:
         f.write(blob)

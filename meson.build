@@ -113,10 +113,11 @@ extra_link_args = []
 extra_objs = []
 mesa_inc = []
 
-if mesa_dir != ''
-  cpp_flags += ['-DBOXEDWINE_OPENGL_OSMESA=1', '-DCHIMERA_STATIC_OSMESA=1', '-I' + (mesa_dir / 'include')]
+if is_guest and mesa_dir != ''
+  cpp_flags += ['-DBOXEDWINE_OPENGL_OSMESA=1', '-DCHIMERA_STATIC_OSMESA=1', '-DGLH=<SDL3/SDL_opengl.h>', '-I' + (mesa_dir / 'include')]
   bw_cpp_list += [
     meson.project_source_root() / bw / 'source/opengl/glcommon.cpp',
+    meson.project_source_root() / bw / 'source/opengl/gles.cpp',
     meson.project_source_root() / bw / 'source/opengl/glext.cpp',
     meson.project_source_root() / bw / 'source/opengl/glfunctions_ext1.cpp',
     meson.project_source_root() / bw / 'source/opengl/glfunctions_ext2.cpp',
@@ -168,7 +169,11 @@ if is_guest
   if mesa_dir != ''
     mesa_target = run_command('sh', '-c', 'find "$1/build-guest2/src/gallium/targets/osmesa" -name target.c.o | head -1', '--', mesa_dir, check: true).stdout().strip()
     mesa_libs = run_command('sh', '-c', 'find "$1/build-guest2" -name "*.a" | sort', '--', mesa_dir, check: true).stdout().strip().split('\n')
-    link_args += [mesa_target, '-Wl,--start-group'] + mesa_libs + ['-Wl,--end-group']
+    # Mesa declares pthread_mutexattr_* weak; force them linked so recursive
+    # mutex creation does not call address zero.
+    link_args += [mesa_target, '-Wl,--start-group'] + mesa_libs + ['-Wl,--end-group',
+      '-Wl,-u,pthread_mutexattr_init', '-Wl,-u,pthread_mutexattr_settype',
+      '-Wl,-u,pthread_mutexattr_destroy']
   endif
   link_args += ['-L' + sr / 'lib', '-lstdc++', '-lgcc', '-lgcc_eh', '-lc', '-lm']
 

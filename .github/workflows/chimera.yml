@@ -54,6 +54,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             meson ninja-build build-essential cmake pkg-config python3 \
+            python3-mako python3-packaging \
             libgl1-mesa-dev libx11-dev libxext-dev libasound2-dev
 
       - name: Cache Qt
@@ -73,6 +74,19 @@ jobs:
           [ -f "$mb/build/meson-cpp/build.ninja" ] || meson setup "$mb/build/meson-cpp" "$mb" -Dguest_cpp=true
           meson compile -C "$mb/build/meson-cpp"
 
+      - name: Cache static guest Mesa (softpipe + OSMesa)
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/mesa/include
+            build/mesa/build-guest2
+          key: boxedwine-mesa-24.0.9-${{ hashFiles('waterbox/setup-mesa.sh') }}
+
+      - name: Build static guest Mesa (softpipe + OSMesa)
+        run: |
+          mb="$PWD/build/chimera-checkout/extern/chimera-common-minibox"
+          bash waterbox/setup-mesa.sh -m "$mb"
+
       - name: Build native reference, guest core, and package
         env:
           CORE_VERSION: ${{ github.sha }}
@@ -82,7 +96,7 @@ jobs:
           sh waterbox/apply-patches.sh
           meson setup build/meson-native -Dminibox_dir="$mb"
           ninja -C build/meson-native
-          MINIBOX_DIR="$mb" sh waterbox/setup-guest.sh
+          MINIBOX_DIR="$mb" MESA_GUEST_DIR="$PWD/build/mesa" sh waterbox/setup-guest.sh
           ninja -C build/meson-guest core.wbx
           ./waterbox/build-package.sh -m "$mb" -r "$PWD/build/chimera-checkout"
 

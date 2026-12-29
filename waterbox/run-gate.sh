@@ -59,7 +59,7 @@ d="$work/boot"
 mkdir -p "$d" "$work/exp_n" "$work/exp_w"
 cp "$work/test.elf" "$d/test.elf"
 printf '{"game":["test.elf"]}' > "$d/slots"
-printf '{"resolution":"320x240","rtc_start":946684800}' > "$d/settings"
+printf '{"resolution":"320x240","renderer":"gdi","rtc_start":946684800}' > "$d/settings"
 n_out="$(run_nat "$d" --frames 20 --export-save "$work/exp_n")"
 w_out="$(run_wbx "$d" --frames 20 --export-save "$work/exp_w")"
 w_early="$(run_wbx "$d" --frames 5)"
@@ -85,7 +85,7 @@ d_rtc="$work/rtc"
 mkdir -p "$d_rtc" "$work/exp_rtc"
 cp "$work/test.elf" "$d_rtc/test.elf"
 printf '{"game":["test.elf"]}' > "$d_rtc/slots"
-printf '{"resolution":"320x240","rtc_start":1262304000}' > "$d_rtc/settings"
+printf '{"resolution":"320x240","renderer":"gdi","rtc_start":1262304000}' > "$d_rtc/settings"
 n_rtc="$(run_nat "$d_rtc" --frames 10)"
 w_rtc="$(run_wbx "$d_rtc" --frames 10 --export-save "$work/exp_rtc")"
 t1="$(python3 -c 'import struct,zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); b=z.read("tmp/out.bin"); print(struct.unpack_from("<I",b,0)[0], struct.unpack_from("<I",b,36)[0], b[8:16].hex(), b[28:36].hex())' "$work/exp_w/overlay.zip")"
@@ -133,7 +133,7 @@ with zipfile.ZipFile("'"$d_sd/overlay.zip"'", "w", zipfile.ZIP_DEFLATED) as z:
     z.writestr("tmp/seed.bin", b"CHIMERA!")
 '
 printf '{"game":["test.elf"],"savedata":["overlay.zip"]}' > "$d_sd/slots"
-printf '{"resolution":"320x240","rtc_start":946684800}' > "$d_sd/settings"
+printf '{"resolution":"320x240","renderer":"gdi","rtc_start":946684800}' > "$d_sd/settings"
 n_sd="$(run_nat "$d_sd" --frames 10)"
 w_sd="$(run_wbx "$d_sd" --frames 10 --export-save "$work/exp_sd")"
 seed_out="$(python3 -c 'import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); print(z.read("tmp/out.bin")[16:24].decode("ascii","replace"))' "$work/exp_sd/overlay.zip")"
@@ -183,7 +183,7 @@ with open(os.path.join(out, "msvbvm60.dll"), "wb") as f:
 PY
 # Deliberately list wine.zip BEFORE tinycore.zip and vbrun6.zip LAST to test dependency + override ordering
 printf '{"game":["msvbvm60.dll","game.zip"],"rootfs":["wine.zip","tinycore.zip","vbrun6.zip"]}' > "$d_wine/slots"
-printf '{"resolution":"320x240","windows_version":"winxp","dll_overrides":"oleaut32=n,b"}' > "$d_wine/settings"
+printf '{"resolution":"320x240","renderer":"gdi","windows_version":"winxp","dll_overrides":"oleaut32=n,b"}' > "$d_wine/settings"
 n_wine="$(run_nat "$d_wine" --frames 8 --export-save "$work/exp_wine_n")"
 w_wine="$(run_wbx "$d_wine" --frames 8 --export-save "$work/exp_wine_w")"
 w_wine_rr="$(run_wbx "$d_wine" --frames 8 --rerecord)"
@@ -204,6 +204,7 @@ need("override=FROM_RUNTIME_LAYER\n", "runtime rootfs layer override")
 need("comp=COMPANION_VB6\n", "companion msvbvm60.dll in system32")
 need("exe_hdr=MZ_SMBX_TEST\n", "mounted game.zip exe")
 need('"Version"="winxp"', "windows_version user.reg patch")
+need('"renderer"="gdi"', "Direct3D gdi user.reg patch")
 env_line = next((l for l in txt.splitlines() if l.startswith("env=")), "")
 for tok in ("bundled=n,b", "msvbvm60=n,b", "oleaut32=n,b"):
     if tok not in env_line:
@@ -239,7 +240,7 @@ with open(os.path.join(out, "msvbvm60.dll"), "wb") as f:
     f.write(b"FW_COMPANION_VB6")
 PY
 printf '{"game":["demo.exe","msvbvm60.dll"]}' > "$d_fw/slots"
-printf '{"resolution":"320x240","windows_version":"win7"}' > "$d_fw/settings"
+printf '{"resolution":"320x240","renderer":"gdi","windows_version":"win7"}' > "$d_fw/settings"
 n_fw="$(run_nat "$d_fw" --frames 6 --export-save "$work/exp_fw_n")"
 w_fw="$(run_wbx "$d_fw" --frames 6 --export-save "$work/exp_fw_w")"
 fw_check="$(python3 - "$work/exp_fw_w/overlay.zip" <<'PY'
@@ -267,17 +268,55 @@ else
 	report "wine:exe-and-fw" FAIL "eq=$([ "$n_fw" = "$w_fw" ] && echo yes || echo no) probe=[$fw_check]"
 fi
 
-# 10. Selecting renderer=osmesa launches cleanly (never fails with invalid "-mesa" arg)
+# 10. Default renderer=osmesa: verify static OSMesa resolves GL entry points in
+#     core.wbx (and writes Direct3D renderer=gl), stays deterministic across runs
+#     and rerecord, and confirm native (built without OSMesa) returns 0 as control.
+python3 "$gen" --gl-probe "$work/gl-probe.elf"
 d_mesa="$work/wine_mesa"
-mkdir -p "$d_mesa"
-cp "$d_fw/rootfs.zip" "$d_fw/demo.exe" "$d_fw/msvbvm60.dll" "$d_fw/slots" "$d_mesa/"
-printf '{"resolution":"320x240","renderer":"osmesa"}' > "$d_mesa/settings"
-n_mesa="$(run_nat "$d_mesa" --frames 4 2>/dev/null || true)"
-w_mesa="$(run_wbx "$d_mesa" --frames 4 2>/dev/null || true)"
-if [ -n "$w_mesa" ] && [ "$n_mesa" = "$w_mesa" ]; then
-	report "wine:osmesa-flag" PASS "renderer=osmesa launches cleanly (native == sandbox)"
+mkdir -p "$d_mesa" "$work/exp_mesa_n" "$work/exp_mesa_w1" "$work/exp_mesa_w2"
+python3 - "$work/gl-probe.elf" "$d_mesa" <<'PY'
+import os, sys, zipfile
+probe = open(sys.argv[1], "rb").read()
+out = sys.argv[2]
+with zipfile.ZipFile(os.path.join(out, "rootfs.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("bin/wine", probe)
+    z.writestr("home/username/.wine/dosdevices/c(_colon_).link", "../drive_c")
+    z.writestr("home/username/.wine/user.reg", "WINE REGISTRY Version 2\n\n[Software\\\\Wine\\\\Direct3D]\n\"VideoMemorySize\"=\"512\"\n")
+with open(os.path.join(out, "demo.exe"), "wb") as f:
+    f.write(b"MZ_GL_TEST")
+PY
+printf '{"game":["demo.exe"],"rootfs":["rootfs.zip"]}' > "$d_mesa/slots"
+printf '{"resolution":"320x240"}' > "$d_mesa/settings"
+n_mesa="$(run_nat "$d_mesa" --frames 6 --export-save "$work/exp_mesa_n" 2>/dev/null || true)"
+w_mesa_err="$work/mesa_w.err"
+w_mesa1="$(run_wbx "$d_mesa" --frames 6 --export-save "$work/exp_mesa_w1" 2>"$w_mesa_err" || true)"
+w_mesa2="$(run_wbx "$d_mesa" --frames 6 --export-save "$work/exp_mesa_w2" 2>/dev/null || true)"
+w_mesa_rr="$(run_wbx "$d_mesa" --frames 6 --rerecord 2>/dev/null || true)"
+mesa_check="$(python3 - "$work/exp_mesa_n/overlay.zip" "$work/exp_mesa_w1/overlay.zip" "$w_mesa_err" <<'PY'
+import sys, zipfile
+nat = zipfile.ZipFile(sys.argv[1]).read("tmp/glprobe.txt").decode("ascii", "replace")
+wbx = zipfile.ZipFile(sys.argv[2]).read("tmp/glprobe.txt").decode("ascii", "replace")
+err = open(sys.argv[3]).read()
+errs = []
+if "clear=0\n" not in nat:
+    errs.append("native control did not report clear=0")
+for sub, label in [
+    ("clear=1\n", "glClearColor via OSMesa"),
+    ("fbo=1\n", "glGenFramebuffers via OSMesa"),
+    ("bogus=0\n", "unknown GL proc rejected"),
+    ('"renderer"="gl"', "Direct3D renderer=gl in user.reg"),
+]:
+    if sub not in wbx:
+        errs.append(f"missing {label}")
+if "not built into this package" in err:
+    errs.append("unexpected GDI fallback notice in core.wbx")
+print("OK" if not errs else "; ".join(errs))
+PY
+)"
+if [ -n "$w_mesa1" ] && [ "$w_mesa1" = "$w_mesa2" ] && [ "$w_mesa1" = "$w_mesa_rr" ] && cmp -s "$work/exp_mesa_w1/overlay.zip" "$work/exp_mesa_w2/overlay.zip" && [ "$mesa_check" = "OK" ]; then
+	report "gl:osmesa-static" PASS "default osmesa resolves GL/FBO procs, sets Direct3D=gl, deterministic & rerecord match"
 else
-	report "wine:osmesa-flag" FAIL "native=[$n_mesa] wbx=[$w_mesa]"
+	report "gl:osmesa-static" FAIL "eq=$([ "$w_mesa1" = "$w_mesa2" ] && echo yes || echo no) rr=$([ "$w_mesa1" = "$w_mesa_rr" ] && echo yes || echo no) check=[$mesa_check]"
 fi
 
 # 11. Virtual MHz instruction budget: 100 MHz runs ~100,000 inst/ms (~16.6M inst in 10 frames)
@@ -286,7 +325,7 @@ d_cpu="$work/cpu_budget"
 mkdir -p "$d_cpu"
 cp "$work/burn.elf" "$d_cpu/burn.elf"
 printf '{"game":["burn.elf"]}' > "$d_cpu/slots"
-printf '{"resolution":"320x240","cpu_mhz":100}' > "$d_cpu/settings"
+printf '{"resolution":"320x240","renderer":"gdi","cpu_mhz":100}' > "$d_cpu/settings"
 n_cpu="$(run_nat "$d_cpu" --frames 10)"
 w_cpu="$(run_wbx "$d_cpu" --frames 10)"
 cpu_ticks="$(printf '%s' "$w_cpu" | sed -n 's/.*ticks=\([0-9]*\).*/\1/p')"

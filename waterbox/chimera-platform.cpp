@@ -928,7 +928,7 @@ KNativeScreenPtr KNativeSystem::getScreen() {
 }
 KOpenGLPtr KNativeSystem::getOpenGL(bool existingOnly) {
 #ifdef BOXEDWINE_OPENGL_OSMESA
-	if (!g_opengl && !existingOnly && KSystem::videoOption == VIDEO_OSMESA) {
+	if (!g_opengl && !existingOnly && KSystem::openglLib == "osmesa") {
 		g_opengl = OsMesaGL::create();
 	}
 #else
@@ -1107,5 +1107,5 @@ FsOpenNode* openProcNetDev(const std::shared_ptr<FsNode>& node, U32 flags, U32) 
 
 #ifndef BOXEDWINE_OPENGL_OSMESA
 void callOpenGL(CPU*, U32) {}
-int getPixelFormats(PixelFormat*, int) { return 0; }
 #endif
+int getPixelFormats(PixelFormat*, int) { return 0; }
