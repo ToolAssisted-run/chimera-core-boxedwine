@@ -661,6 +661,215 @@ def build_cpu_burn() -> bytes:
     return pack_elf32(a.finalize(), b"\x00" * 64, data_off, 0x500)
 
 
+def build_unlink_probe() -> bytes:
+    """Exercises POSIX unlink-while-open on the in-memory overlay filesystem:
+    creates /tmp/unlinked.tmp, unlinks it while keeping the fd open, writes and
+    reads back 7 bytes through the open fd, checks stat returns -ENOENT, and
+    records the outcome in /tmp/unlink.bin (wr_rc, rd_rc, stat_rc, 7 bytes)."""
+    data_off = 0x0400
+    data_va = VADDR + data_off
+    data = bytearray(0x0400)
+    pos = 0
+
+    def add_str(b: bytes) -> int:
+        nonlocal pos
+        addr = data_va + pos
+        data[pos:pos + len(b) + 1] = b + b"\x00"
+        pos += len(b) + 1
+        return addr
+
+    s_tmp = add_str(b"/tmp/unlinked.tmp")
+    s_out = add_str(b"/tmp/unlink.bin")
+    s_msg = add_str(b"OPENOK!")
+    v_fd = data_va + 0x100
+    v_res = data_va + 0x120  # [0]=wr_rc, [4]=rd_rc, [8]=stat_rc, [12..19]=readback
+    v_stat = data_va + 0x180
+    v_ts = data_va + 0x240
+    struct.pack_into("<II", data, 0x240, 0, 16_000_000)
+
+    a = Asm32(VADDR + 0x80)
+    # open("/tmp/unlinked.tmp", O_RDWR|O_CREAT|O_TRUNC = 0x242, 0644)
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, s_tmp)
+    a.mov_r32_imm32(1, 0x242)
+    a.mov_r32_imm32(2, 0o644)
+    a.int80()
+    a.mov_m32_r32(v_fd, 0)
+
+    # unlink("/tmp/unlinked.tmp") -> syscall 10
+    a.mov_r32_imm32(0, 10)
+    a.mov_r32_imm32(3, s_tmp)
+    a.int80()
+
+    # write(fd, "OPENOK!", 7) -> syscall 4
+    a.mov_r32_imm32(0, 4)
+    a.mov_r32_m32(3, v_fd)
+    a.mov_r32_imm32(1, s_msg)
+    a.mov_r32_imm32(2, 7)
+    a.int80()
+    a.mov_m32_r32(v_res + 0, 0)
+
+    # lseek(fd, 0, SEEK_SET) -> syscall 19
+    a.mov_r32_imm32(0, 19)
+    a.mov_r32_m32(3, v_fd)
+    a.mov_r32_imm32(1, 0)
+    a.mov_r32_imm32(2, 0)
+    a.int80()
+
+    # read(fd, v_res + 12, 7) -> syscall 3
+    a.mov_r32_imm32(0, 3)
+    a.mov_r32_m32(3, v_fd)
+    a.mov_r32_imm32(1, v_res + 12)
+    a.mov_r32_imm32(2, 7)
+    a.int80()
+    a.mov_m32_r32(v_res + 4, 0)
+
+    # open("/tmp/unlinked.tmp", O_RDONLY) -> must return -ENOENT (-2)
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, s_tmp)
+    a.mov_r32_imm32(1, 0)
+    a.mov_r32_imm32(2, 0)
+    a.int80()
+    a.mov_m32_r32(v_res + 8, 0)
+
+    # close(fd)
+    a.mov_r32_imm32(0, 6)
+    a.mov_r32_m32(3, v_fd)
+    a.int80()
+
+    # open("/tmp/unlink.bin", O_WRONLY|O_CREAT|O_TRUNC, 0644) and write 20 bytes
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, s_out)
+    a.mov_r32_imm32(1, 0x241)
+    a.mov_r32_imm32(2, 0o644)
+    a.int80()
+    a.emit(b"\x89\xC3")  # mov ebx, eax
+    a.mov_r32_imm32(0, 4)
+    a.mov_r32_imm32(1, v_res)
+    a.mov_r32_imm32(2, 20)
+    a.int80()
+    a.mov_r32_imm32(0, 6)
+    a.int80()
+
+    a.label("sleep_loop")
+    a.mov_r32_imm32(0, 162)
+    a.mov_r32_imm32(3, v_ts)
+    a.mov_r32_imm32(1, 0)
+    a.int80()
+    a.jmp("sleep_loop")
+    return pack_elf32(a.finalize(), bytes(data), data_off, 0x0900)
+
+
+def build_x11_input_probe() -> bytes:
+    """Connects to BoxedWine's internal X11 server via int 0x9b, selects
+    keyboard/button/motion events on the root window, focuses it, and logs each
+    received GuestXEvent (first 64 bytes) into /tmp/x11events.bin."""
+    X11_OPEN_DISPLAY = 0
+    X11_SET_INPUT_FOCUS = 14
+    X11_SELECT_INPUT = 15
+    X11_GET_EVENT = 32
+    X11_LOCK_EVENTS = 156
+    X11_UNLOCK_EVENTS = 157
+    X11_REMOVE_EVENT = 158
+    EVENT_MASK = 0x4F  # KeyPress|KeyRelease|ButtonPress|ButtonRelease|PointerMotion
+
+    data_off = 0x0400
+    data_va = VADDR + data_off
+    data = bytearray(0x0400)
+    s_out = data_va
+    out_name = b"/tmp/x11events.bin\x00"
+    data[0:len(out_name)] = out_name
+    v_dpy = data_va + 0x040
+    v_root = data_va + 0x044
+    v_fd = data_va + 0x048
+    v_ts = data_va + 0x050
+    v_ev = data_va + 0x100
+    struct.pack_into("<II", data, 0x050, 0, 8_000_000)  # 8 ms poll
+
+    a = Asm32(VADDR + 0x80)
+
+    def push_imm(val: int) -> None:
+        a.emit(b"\x68" + struct.pack("<I", val & 0xFFFFFFFF))
+
+    def push_mem(addr: int) -> None:
+        a.emit(b"\xFF\x35" + struct.pack("<I", addr & 0xFFFFFFFF))
+
+    def x11_call(idx: int, n_args: int) -> None:
+        push_imm(idx)
+        a.emit(b"\xCD\x9B")
+        a.emit(b"\x83\xC4" + bytes([(n_args + 1) * 4]))
+
+    # dpy = XOpenDisplay(NULL)
+    push_imm(0)
+    x11_call(X11_OPEN_DISPLAY, 1)
+    a.mov_m32_r32(v_dpy, 0)
+
+    # root = dpy->screens->root (offsets 0x8C, 0x08)
+    a.emit(b"\x8B\x80" + struct.pack("<I", 0x8C))  # mov eax, [eax+0x8c]
+    a.emit(b"\x8B\x40\x08")                        # mov eax, [eax+8]
+    a.mov_m32_r32(v_root, 0)
+
+    # XSelectInput(dpy, root, EVENT_MASK)
+    push_imm(EVENT_MASK)
+    push_mem(v_root)
+    push_mem(v_dpy)
+    x11_call(X11_SELECT_INPUT, 3)
+
+    # XSetInputFocus(dpy, root, RevertToPointerRoot=2, CurrentTime=0)
+    push_imm(0)
+    push_imm(2)
+    push_mem(v_root)
+    push_mem(v_dpy)
+    x11_call(X11_SET_INPUT_FOCUS, 4)
+
+    # fd = open("/tmp/x11events.bin", O_WRONLY|O_CREAT|O_TRUNC, 0644)
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, s_out)
+    a.mov_r32_imm32(1, 0x241)
+    a.mov_r32_imm32(2, 0o644)
+    a.int80()
+    a.mov_m32_r32(v_fd, 0)
+
+    a.label("poll_loop")
+    # XLockEvents(dpy)
+    push_mem(v_dpy)
+    x11_call(X11_LOCK_EVENTS, 1)
+    # XGetEvent(dpy, v_ev, 0)
+    push_imm(0)
+    push_imm(v_ev)
+    push_mem(v_dpy)
+    x11_call(X11_GET_EVENT, 3)
+    a.emit(b"\x85\xC0")  # test eax, eax
+    a.jcc(0x84, "no_event")
+
+    # XRemoveEvent(dpy, 0)
+    push_imm(0)
+    push_mem(v_dpy)
+    x11_call(X11_REMOVE_EVENT, 2)
+    # XUnlockEvents(dpy)
+    push_mem(v_dpy)
+    x11_call(X11_UNLOCK_EVENTS, 1)
+
+    # write(fd, v_ev, 64)
+    a.mov_r32_imm32(0, 4)
+    a.mov_r32_m32(3, v_fd)
+    a.mov_r32_imm32(1, v_ev)
+    a.mov_r32_imm32(2, 64)
+    a.int80()
+    a.jmp("poll_loop")
+
+    a.label("no_event")
+    push_mem(v_dpy)
+    x11_call(X11_UNLOCK_EVENTS, 1)
+    # nanosleep(8ms)
+    a.mov_r32_imm32(0, 162)
+    a.mov_r32_imm32(3, v_ts)
+    a.mov_r32_imm32(1, 0)
+    a.int80()
+    a.jmp("poll_loop")
+    return pack_elf32(a.finalize(), bytes(data), data_off, 0x0900)
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--wine-probe":
         out_path = sys.argv[2]
@@ -671,10 +880,16 @@ if __name__ == "__main__":
     elif len(sys.argv) == 3 and sys.argv[1] == "--cpu-burn":
         out_path = sys.argv[2]
         blob = build_cpu_burn()
+    elif len(sys.argv) == 3 and sys.argv[1] == "--unlink-probe":
+        out_path = sys.argv[2]
+        blob = build_unlink_probe()
+    elif len(sys.argv) == 3 and sys.argv[1] == "--x11-input-probe":
+        out_path = sys.argv[2]
+        blob = build_x11_input_probe()
     elif len(sys.argv) == 2 and not sys.argv[1].startswith("-"):
         out_path = sys.argv[1]
         blob = build_elf()
     else:
-        sys.exit("usage: gen-x86-elf.py [--wine-probe|--gl-probe|--cpu-burn] <out.elf>")
+        sys.exit("usage: gen-x86-elf.py [--wine-probe|--gl-probe|--cpu-burn|--unlink-probe|--x11-input-probe] <out.elf>")
     with open(out_path, "wb") as f:
         f.write(blob)

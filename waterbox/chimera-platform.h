@@ -38,6 +38,7 @@ void chimeraAudioReset();
 void chimeraAudioRenderFrame(int16_t* outStereo, int pairs);
 
 // Headless input injection & lag polling flag
+void chimeraInputResetAll();
 void chimeraInputResetFrame();
 void chimeraInputPushKey(uint32_t sdlScancode, bool down);
 void chimeraInputPushMouseMove(int x, int y);

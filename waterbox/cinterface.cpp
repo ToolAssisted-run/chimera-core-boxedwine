@@ -174,7 +174,7 @@ static std::string g_winVer = "win98";
 static std::string g_d3dRenderer = "gdi";
 static std::string g_autoDllOverrides;
 static std::string g_userDllOverrides;
-static uint8_t g_btnNow[NUM_BUTTONS] = {};
+static uint8_t g_btnSet[NUM_BUTTONS] = {};
 static uint8_t g_btnPrev[NUM_BUTTONS] = {};
 static int32_t g_axis[2] = { 32768, 32768 };
 static int g_lastMouseX = -1, g_lastMouseY = -1;
@@ -249,6 +249,68 @@ static std::vector<std::string> orderRootfsZips(const std::vector<std::string>& 
 	out.reserve(n);
 	for (size_t idx : order) out.push_back(in[idx]);
 	return out;
+}
+
+static bool isModifierScancode(uint32_t sc) {
+	return sc == SDL_SCANCODE_LSHIFT || sc == SDL_SCANCODE_RSHIFT ||
+	       sc == SDL_SCANCODE_LCTRL || sc == SDL_SCANCODE_RCTRL ||
+	       sc == SDL_SCANCODE_LALT || sc == SDL_SCANCODE_RALT ||
+	       sc == SDL_SCANCODE_CAPSLOCK || sc == SDL_SCANCODE_NUMLOCKCLEAR ||
+	       sc == SDL_SCANCODE_SCROLLLOCK;
+}
+
+static std::string resolveZipProgram(const std::string& rawProgram, const std::vector<std::string>& zipEntries) {
+	std::string want = trimStr(rawProgram);
+	if (want.size() >= 2 && ((want.front() == '"' && want.back() == '"') || (want.front() == '\'' && want.back() == '\''))) {
+		want = trimStr(want.substr(1, want.size() - 2));
+	}
+	for (char& c : want) if (c == '\\') c = '/';
+	while (want.size() >= 2 && want[0] == '.' && want[1] == '/') want.erase(0, 2);
+	while (!want.empty() && want.front() == '/') want.erase(want.begin());
+	std::string wantLower = toLowerStr(want);
+	if (wantLower.compare(0, 7, "c:/app/") == 0) {
+		want = want.substr(7);
+		wantLower = wantLower.substr(7);
+	}
+	if (want.empty()) return want;
+
+	auto findExactCI = [&](const std::string& targetLower) -> std::string {
+		for (const auto& e : zipEntries) {
+			if (toLowerStr(e) == targetLower) return e;
+		}
+		return "";
+	};
+	auto findBasenameCI = [&](const std::string& targetBaseLower) -> std::string {
+		std::string best;
+		int bestDepth = 1 << 30;
+		std::string bestLower;
+		for (const auto& e : zipEntries) {
+			if (toLowerStr(basenameOf(e)) != targetBaseLower) continue;
+			int depth = (int)std::count(e.begin(), e.end(), '/');
+			std::string el = toLowerStr(e);
+			if (best.empty() || depth < bestDepth || (depth == bestDepth && el < bestLower)) {
+				best = e;
+				bestDepth = depth;
+				bestLower = el;
+			}
+		}
+		return best;
+	};
+
+	const bool hasExt = endsWithCI(wantLower, ".exe") || endsWithCI(wantLower, ".bat");
+	if (std::string m = findExactCI(wantLower); !m.empty()) return m;
+	if (!hasExt) {
+		if (std::string m = findExactCI(wantLower + ".exe"); !m.empty()) return m;
+		if (std::string m = findExactCI(wantLower + ".bat"); !m.empty()) return m;
+	}
+	if (wantLower.find('/') == std::string::npos) {
+		if (std::string m = findBasenameCI(wantLower); !m.empty()) return m;
+		if (!hasExt) {
+			if (std::string m = findBasenameCI(wantLower + ".exe"); !m.empty()) return m;
+			if (std::string m = findBasenameCI(wantLower + ".bat"); !m.empty()) return m;
+		}
+	}
+	return want;
 }
 
 static bool isPrimaryLaunchExt(const std::string& p) {
@@ -382,12 +444,13 @@ int Init() {
 	g_d3dRenderer = "gdi";
 	g_autoDllOverrides.clear();
 	g_userDllOverrides.clear();
-	memset(g_btnNow, 0, sizeof(g_btnNow));
+	memset(g_btnSet, 0, sizeof(g_btnSet));
 	memset(g_btnPrev, 0, sizeof(g_btnPrev));
 	g_axis[0] = 32768;
 	g_axis[1] = 32768;
 	g_lastMouseX = -1;
 	g_lastMouseY = -1;
+	chimeraInputResetAll();
 
 	// Parse settings
 	std::string settingsJson;
@@ -538,7 +601,9 @@ int Init() {
 			std::string base = basenameOf(fp);
 			chimeraRamFsPutFile(targetDirHost + "/" + base, bytes.data(), bytes.size());
 			if (endsWithCI(base, ".dll") || endsWithCI(base, ".ocx")) {
-				chimeraRamFsPutFile(sys32Host + "/" + base, bytes.data(), bytes.size());
+				// Wine's system32 files are lowercase; stage lowercase so companion DLLs
+				// shadow any matching builtin in the rootfs regardless of host filename case.
+				chimeraRamFsPutFile(sys32Host + "/" + toLowerStr(base), bytes.data(), bytes.size());
 				appendDllOverride(g_autoDllOverrides, dllStemLower(base) + "=n,b");
 			}
 		}
@@ -571,11 +636,7 @@ int Init() {
 
 		std::string chosenRel;
 		if (!program.empty()) {
-			chosenRel = program;
-			for (char& c : chosenRel) if (c == '\\') c = '/';
-			while (!chosenRel.empty() && chosenRel.front() == '/') chosenRel.erase(chosenRel.begin());
-			std::string low = toLowerStr(chosenRel);
-			if (low.compare(0, 7, "c:/app/") == 0) chosenRel = chosenRel.substr(7);
+			chosenRel = resolveZipProgram(program, zipEntries);
 		} else {
 			// Auto-detect shallowest .exe/.bat inside the game archive (deprioritize uninstallers/installers).
 			struct Cand { int prio; int depth; std::string lower; std::string rel; };
@@ -673,7 +734,7 @@ const char* GetLoadError() { return g_loadError; }
 
 void SetButton(int index, int state) {
 	if (index >= 0 && index < NUM_BUTTONS) {
-		g_btnNow[index] = state ? 1 : 0;
+		g_btnSet[index] = state ? 1 : 0;
 	}
 }
 
@@ -689,9 +750,12 @@ void SetRenderingEnabled(int) {
 
 void FrameAdvance(uint64_t buttons) {
 	if (!g_running) return;
-	// Buttons 0..63 also arrive in the 64-bit bitmask when SetButton isn't used
+	// Chimera calls SetButton only on changes (deltas); keep g_btnSet persistent
+	// across frames, and OR in buttons 0..63 from the bitmask for callers that skip SetButton.
+	uint8_t btnNow[NUM_BUTTONS];
+	memcpy(btnNow, g_btnSet, sizeof(btnNow));
 	for (int i = 0; i < 64 && i < NUM_BUTTONS; i++) {
-		if ((buttons >> i) & 1ULL) g_btnNow[i] = 1;
+		if ((buttons >> i) & 1ULL) btnNow[i] = 1;
 	}
 
 	chimeraInputResetFrame();
@@ -706,18 +770,28 @@ void FrameAdvance(uint64_t buttons) {
 	}
 	// Mouse buttons 0..2
 	for (int b = 0; b < 3; b++) {
-		if (g_btnNow[b] != g_btnPrev[b]) {
-			chimeraInputPushMouseButton((uint32_t)b, g_btnNow[b] != 0, mx, my);
+		if (btnNow[b] != g_btnPrev[b]) {
+			chimeraInputPushMouseButton((uint32_t)b, btnNow[b] != 0, mx, my);
 		}
 	}
-	// Keyboard buttons 3..101
+	// Keyboard buttons 3..102: modifier presses first, then regular keys, then modifier releases,
+	// so same-frame combos (e.g. Shift+A) see the active modifier state.
 	for (int k = 3; k < NUM_BUTTONS; k++) {
-		if (g_btnNow[k] != g_btnPrev[k]) {
-			chimeraInputPushKey(kButtonScancode[k], g_btnNow[k] != 0);
+		if (btnNow[k] && !g_btnPrev[k] && isModifierScancode(kButtonScancode[k])) {
+			chimeraInputPushKey(kButtonScancode[k], true);
 		}
 	}
-	memcpy(g_btnPrev, g_btnNow, sizeof(g_btnPrev));
-	memset(g_btnNow, 0, sizeof(g_btnNow)); // cleared for next frame's SetButton calls
+	for (int k = 3; k < NUM_BUTTONS; k++) {
+		if (btnNow[k] != g_btnPrev[k] && !isModifierScancode(kButtonScancode[k])) {
+			chimeraInputPushKey(kButtonScancode[k], btnNow[k] != 0);
+		}
+	}
+	for (int k = 3; k < NUM_BUTTONS; k++) {
+		if (!btnNow[k] && g_btnPrev[k] && isModifierScancode(kButtonScancode[k])) {
+			chimeraInputPushKey(kButtonScancode[k], false);
+		}
+	}
+	memcpy(g_btnPrev, btnNow, sizeof(g_btnPrev));
 
 	KNativeSystem::getCurrentInput()->processEvents();
 

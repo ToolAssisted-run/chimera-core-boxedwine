@@ -87,6 +87,7 @@ static uintptr_t proc(mb_host *h, const char *name)
 }
 
 typedef struct { uint64_t start, len; int wire; } Press;
+typedef struct { uint64_t frame; int axis, value; } AxisEv;
 
 int main(int argc, char **argv)
 {
@@ -99,8 +100,9 @@ int main(int argc, char **argv)
 	uint64_t frames = 30;
 	int rerecord = 0, turbo_every = 0;
 	uint64_t stall_ms = 0, save_state_at = 0;
-	const char *save_state_path = NULL, *load_state_path = NULL, *export_save = NULL;
+	const char *save_state_path = NULL, *load_state_path = NULL, *export_save = NULL, *dump_bgra = NULL;
 	Press presses[64]; int npress = 0;
+	AxisEv axes[64]; int naxes = 0;
 
 	for (int i = 3; i < argc; i++) {
 		if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = strtoull(argv[++i], NULL, 10);
@@ -110,9 +112,13 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--save-state") && i + 2 < argc) { save_state_at = strtoull(argv[++i], NULL, 10); save_state_path = argv[++i]; }
 		else if (!strcmp(argv[i], "--load-state") && i + 1 < argc) load_state_path = argv[++i];
 		else if (!strcmp(argv[i], "--export-save") && i + 1 < argc) export_save = argv[++i];
+		else if (!strcmp(argv[i], "--dump-bgra") && i + 1 < argc) dump_bgra = argv[++i];
 		else if (!strcmp(argv[i], "--press") && i + 1 < argc && npress < 64) {
 			sscanf(argv[++i], "%lu:%lu:%d", &presses[npress].start, &presses[npress].len, &presses[npress].wire);
 			npress++;
+		} else if (!strcmp(argv[i], "--axis") && i + 1 < argc && naxes < 64) {
+			sscanf(argv[++i], "%lu:%d:%d", &axes[naxes].frame, &axes[naxes].axis, &axes[naxes].value);
+			naxes++;
 		}
 	}
 
@@ -149,6 +155,7 @@ int main(int argc, char **argv)
 	i32fn g_Init = (i32fn)proc(h, "Init");
 	ptrfn g_GetLoadError = (ptrfn)proc(h, "GetLoadError");
 	setfn g_SetButton = (setfn)proc(h, "SetButton");
+	setfn g_SetAxis = (setfn)proc(h, "SetAxis");
 	voidfn_i32 g_SetRend = (voidfn_i32)proc(h, "SetRenderingEnabled");
 	framefn g_FrameAdvance = (framefn)proc(h, "FrameAdvance");
 	u64fn g_GetFrameCount = (u64fn)proc(h, "GetFrameCount");
@@ -201,6 +208,8 @@ int main(int argc, char **argv)
 	uint64_t audio_acc = 0xcbf29ce484222325ULL;
 	uint64_t polled = 0;
 
+	uint8_t btnSent[128];
+	memset(btnSent, 0, sizeof(btnSent));
 	for (uint64_t f = start_frame; f < frames; f++) {
 		if (stall_ms > 0 && f == frames / 2) {
 			struct timespec ts = { (time_t)(stall_ms / 1000), (long)((stall_ms % 1000) * 1000000UL) };
@@ -217,10 +226,23 @@ int main(int argc, char **argv)
 			fail_mb("rerecord load", &r);
 			wbx_activate_host(h, &r);
 			fail_mb("rerecord act", &r);
+			memset(btnSent, 0xFF, sizeof(btnSent));
 		}
+		for (int a = 0; a < naxes; a++) {
+			if (f == axes[a].frame) g_SetAxis(axes[a].axis, axes[a].value);
+		}
+		uint8_t btnWant[128];
+		memset(btnWant, 0, sizeof(btnWant));
 		for (int p = 0; p < npress; p++) {
-			if (f >= presses[p].start && f < presses[p].start + presses[p].len)
-				g_SetButton(presses[p].wire, 1);
+			if (presses[p].wire >= 0 && presses[p].wire < 128 &&
+			    f >= presses[p].start && f < presses[p].start + presses[p].len)
+				btnWant[presses[p].wire] = 1;
+		}
+		for (int w = 0; w < 128; w++) {
+			if (btnWant[w] != btnSent[w]) {
+				g_SetButton(w, btnWant[w]);
+				btnSent[w] = btnWant[w];
+			}
 		}
 		g_FrameAdvance(0);
 		if (g_InputWasRead() != 0) polled++;
@@ -260,6 +282,11 @@ int main(int argc, char **argv)
 	}
 	printf("]\n");
 
+	if (dump_bgra) {
+		size_t vw = (size_t)g_GetVideoW(), vh = (size_t)g_GetVideoH();
+		FILE *df = fopen(dump_bgra, "wb");
+		if (df) { fwrite((const uint8_t *)g_GetVideoBgra(), 1, vw * vh * 4, df); fclose(df); }
+	}
 	if (export_save) {
 		mkdir(export_save, 0755);
 		int ns = g_SaveCount();

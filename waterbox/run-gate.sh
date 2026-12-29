@@ -335,6 +335,144 @@ else
 	report "cpu:mhz-budget" FAIL "ticks=${cpu_ticks:-0} (expected >= 10000000) native=[$n_cpu] wbx=[$w_cpu]"
 fi
 
+# 12. POSIX unlink-while-open on the in-memory overlay filesystem (Wine shared memory tmpmap)
+python3 "$gen" --unlink-probe "$work/unlink.elf"
+d_ul="$work/unlink_case"
+mkdir -p "$d_ul" "$work/exp_ul_n" "$work/exp_ul_w"
+cp "$work/unlink.elf" "$d_ul/unlink.elf"
+printf '{"game":["unlink.elf"]}' > "$d_ul/slots"
+printf '{"resolution":"320x240","renderer":"gdi"}' > "$d_ul/settings"
+n_ul="$(run_nat "$d_ul" --frames 6 --export-save "$work/exp_ul_n")"
+w_ul="$(run_wbx "$d_ul" --frames 6 --export-save "$work/exp_ul_w")"
+ul_check="$(python3 - "$work/exp_ul_w/overlay.zip" <<'PY'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+b = z.read("tmp/unlink.bin")
+wr_rc, rd_rc, st_rc = struct.unpack_from("<iii", b, 0)
+msg = b[12:19].decode("ascii", "replace")
+if wr_rc == 7 and rd_rc == 7 and st_rc == -2 and msg == "OPENOK!" and "tmp/unlinked.tmp" not in z.namelist():
+    print("OK")
+else:
+    print(f"wr={wr_rc} rd={rd_rc} stat={st_rc} msg={msg!r} names={z.namelist()}")
+PY
+)"
+if [ -n "$w_ul" ] && [ "$n_ul" = "$w_ul" ] && [ "$ul_check" = "OK" ]; then
+	report "fs:unlinked-open" PASS "unlinked open file read/write succeeds while path returns -ENOENT (native == sandbox)"
+else
+	report "fs:unlinked-open" FAIL "eq=$([ "$n_ul" = "$w_ul" ] && echo yes || echo no) check=[$ul_check]"
+fi
+
+# 13. Case-insensitive program lookup inside game.zip (stem without .exe/subfolder)
+#     and uppercase companion DLL shadowing a lowercase Wine system32 builtin.
+d_prog="$work/wine_prog"
+mkdir -p "$d_prog" "$work/exp_prog_n" "$work/exp_prog_w"
+python3 - "$work/wine-probe.elf" "$d_prog" <<'PY'
+import os, sys, zipfile
+probe = open(sys.argv[1], "rb").read()
+out = sys.argv[2]
+with zipfile.ZipFile(os.path.join(out, "rootfs.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("bin/wine", probe)
+    z.writestr("home/username/.wine/dosdevices/c(_colon_).link", "../drive_c")
+    z.writestr("home/username/.wine/drive_c/windows/system32/msvbvm60.dll", "OLD_BUILTIN_STUB")
+    z.writestr("home/username/.wine/user.reg", "WINE REGISTRY Version 2\n\n[Software\\\\Wine]\n\"Version\"=\"win98\"\n")
+with zipfile.ZipFile(os.path.join(out, "SMBX.zip"), "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("readme.exe", "OTHER_EXE")
+    z.writestr("SMBX38A/SMBX38A.EXE", "MZ_SMBX38A")
+with open(os.path.join(out, "MSVBVM60.DLL"), "wb") as f:
+    f.write(b"UPPER_COMPANION_VB6")
+PY
+printf '{"game":["SMBX.zip","MSVBVM60.DLL"],"rootfs":["rootfs.zip"]}' > "$d_prog/slots"
+printf '{"resolution":"320x240","renderer":"gdi","program":"smbx38a"}' > "$d_prog/settings"
+n_prog="$(run_nat "$d_prog" --frames 6 --export-save "$work/exp_prog_n")"
+w_prog="$(run_wbx "$d_prog" --frames 6 --export-save "$work/exp_prog_w")"
+prog_check="$(python3 - "$work/exp_prog_w/overlay.zip" <<'PY'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+txt = z.read("tmp/probe.txt").decode("ascii", "replace")
+errs = []
+for sub, label in [
+    ("cwd=/home/username/.wine/drive_c/app/SMBX38A\n", "nested cwd"),
+    ("arg1=SMBX38A.EXE\n", "resolved arg1"),
+    ("exe_hdr=MZ_SMBX38A\n", "resolved exe bytes"),
+    ("comp=UPPER_COMPANION_VB6\n", "uppercase companion DLL shadowed lowercase system32"),
+    ("msvbvm60=n,b", "WINEDLLOVERRIDES"),
+]:
+    if sub not in txt:
+        errs.append(f"missing {label}")
+print("OK" if not errs else "; ".join(errs))
+PY
+)"
+if [ -n "$w_prog" ] && [ "$n_prog" = "$w_prog" ] && [ "$prog_check" = "OK" ]; then
+	report "wine:program-and-dll-case" PASS "archive program stem matched nested exe and uppercase companion DLL shadowed system32"
+else
+	report "wine:program-and-dll-case" FAIL "eq=$([ "$n_prog" = "$w_prog" ] && echo yes || echo no) probe=[$prog_check]"
+fi
+
+# 14. X11 mouse + keyboard input: Left/Right click coords & buttons, SDL->X11 keycodes,
+#     same-frame Shift+A modifier ordering, and held key >= 64 (Space) persisting across frames.
+python3 "$gen" --x11-input-probe "$work/x11in.elf"
+d_in="$work/x11_input"
+mkdir -p "$d_in" "$work/exp_in_n" "$work/exp_in_w"
+cp "$work/x11in.elf" "$d_in/x11in.elf"
+printf '{"game":["x11in.elf"]}' > "$d_in/slots"
+printf '{"resolution":"320x240","renderer":"gdi"}' > "$d_in/settings"
+# Frame 2: move mouse to (160, 120) -> axes (32768, 32768)
+# Frame 3..4: Left click (wire 0 -> X11 button 1)
+# Frame 5..6: Right click (wire 2 -> X11 button 3)
+# Frame 7..8: Left Shift (wire 59 -> X11 0x32) + A (wire 47 -> X11 0x26) on same frame
+# Frame 10..13 (4 frames): Space (wire 73 >= 64 -> X11 0x41), must release at frame 14 (~233ms), NOT frame 11 (~183ms)
+IN_ARGS="--frames 18 --axis 2:0:32768 --axis 2:1:32768 --press 3:2:0 --press 5:2:2 --press 7:2:59 --press 7:2:47 --press 10:4:73"
+n_in="$(run_nat "$d_in" $IN_ARGS --export-save "$work/exp_in_n")"
+w_in="$(run_wbx "$d_in" $IN_ARGS --export-save "$work/exp_in_w")"
+in_check="$(python3 - "$work/exp_in_w/overlay.zip" <<'PY'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+raw = z.read("tmp/x11events.bin")
+evs = []
+for off in range(0, len(raw), 64):
+    ev_type = struct.unpack_from("<i", raw, off)[0]
+    tm = struct.unpack_from("<I", raw, off + 28)[0]
+    x, y = struct.unpack_from("<ii", raw, off + 32)
+    state, detail = struct.unpack_from("<II", raw, off + 48)
+    evs.append((ev_type, detail, x, y, state, tm))
+
+errs = []
+# ButtonPress=4, ButtonRelease=5
+b1_down = [e for e in evs if e[0] == 4 and e[1] == 1 and e[2] == 160 and e[3] == 120]
+b1_up   = [e for e in evs if e[0] == 5 and e[1] == 1 and e[2] == 160 and e[3] == 120]
+b3_down = [e for e in evs if e[0] == 4 and e[1] == 3 and e[2] == 160 and e[3] == 120]
+b3_up   = [e for e in evs if e[0] == 5 and e[1] == 3 and e[2] == 160 and e[3] == 120]
+if not b1_down or not b1_up:
+    errs.append(f"missing Left button press/release at (160,120): {evs}")
+if not b3_down or not b3_up:
+    errs.append(f"missing Right button press/release at (160,120): {evs}")
+
+# KeyPress=2, KeyRelease=3: Shift (0x32) + A (0x26) with ShiftMask (0x1) set on A
+a_down = [e for e in evs if e[0] == 2 and e[1] == 0x26]
+a_up   = [e for e in evs if e[0] == 3 and e[1] == 0x26]
+if not a_down or not (a_down[0][4] & 1):
+    errs.append(f"Key A press missing or without ShiftMask: {a_down}")
+if not a_up:
+    errs.append("Key A release missing")
+
+# Space (wire 73, X11 0x41) held frames 10..13 (4 frames = ~66ms) -> release must be >= 50ms after press
+sp_down = [e for e in evs if e[0] == 2 and e[1] == 0x41]
+sp_up   = [e for e in evs if e[0] == 3 and e[1] == 0x41]
+if not sp_down or not sp_up:
+    errs.append(f"Space press/release missing: down={sp_down} up={sp_up}")
+else:
+    held_ms = sp_up[0][5] - sp_down[0][5]
+    if held_ms < 50:
+        errs.append(f"Space released early after {held_ms}ms (expected >= 50ms for 4-frame hold)")
+print("OK" if not errs else "; ".join(errs))
+PY
+)"
+if [ -n "$w_in" ] && [ "$n_in" = "$w_in" ] && cmp -s "$work/exp_in_n/overlay.zip" "$work/exp_in_w/overlay.zip" && [ "$in_check" = "OK" ]; then
+	report "input:x11-mouse-kbd" PASS "mouse buttons/coords, SDL->X11 keycodes, Shift+A, and 4-frame held Space (>=64) match native == sandbox"
+else
+	report "input:x11-mouse-kbd" FAIL "eq=$([ "$n_in" = "$w_in" ] && echo yes || echo no) check=[$in_check]"
+fi
+
 echo
 echo "$ok ok, $failed failed, $skipped skipped"
 [ "$failed" -eq 0 ]

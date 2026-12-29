@@ -34,6 +34,7 @@ extern "C" {
 #ifdef BOXEDWINE_OPENGL_OSMESA
 #include "../extern/boxedwine/source/opengl/osmesa/osmesa.h"
 #endif
+#include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -80,13 +81,13 @@ struct RamNode {
 
 struct RamOpenFd {
 	bool active = false;
-	std::string path;
+	std::shared_ptr<RamNode> node;
 	int64_t pos = 0;
 	int flags = 0;
 };
 
 static constexpr int RAM_FD_BASE = 0x40000000;
-static std::map<std::string, RamNode> g_ramFs;
+static std::map<std::string, std::shared_ptr<RamNode>> g_ramFs;
 static std::vector<RamOpenFd> g_ramFds;
 
 static std::string normPath(const char* raw) {
@@ -126,10 +127,10 @@ static bool isRamPath(const std::string& p) {
 void chimeraRamFsReset() {
 	g_ramFs.clear();
 	g_ramFds.clear();
-	RamNode root;
-	root.isDir = true;
-	root.mtimeSec = g_rtcBaseUnix;
-	g_ramFs[CHIMERA_RAM_ROOT] = root;
+	auto root = std::make_shared<RamNode>();
+	root->isDir = true;
+	root->mtimeSec = g_rtcBaseUnix;
+	g_ramFs[CHIMERA_RAM_ROOT] = std::move(root);
 }
 
 void chimeraRamFsMkdirP(const std::string& raw) {
@@ -137,16 +138,20 @@ void chimeraRamFsMkdirP(const std::string& raw) {
 	if (!isRamPath(p)) return;
 	size_t pos = strlen(CHIMERA_RAM_ROOT);
 	if (g_ramFs.find(CHIMERA_RAM_ROOT) == g_ramFs.end()) {
-		RamNode r; r.isDir = true; r.mtimeSec = g_rtcBaseUnix;
-		g_ramFs[CHIMERA_RAM_ROOT] = r;
+		auto r = std::make_shared<RamNode>();
+		r->isDir = true;
+		r->mtimeSec = g_rtcBaseUnix;
+		g_ramFs[CHIMERA_RAM_ROOT] = std::move(r);
 	}
 	while (pos < p.size()) {
 		size_t next = p.find('/', pos + 1);
 		std::string sub = (next == std::string::npos) ? p : p.substr(0, next);
 		auto it = g_ramFs.find(sub);
 		if (it == g_ramFs.end()) {
-			RamNode d; d.isDir = true; d.mtimeSec = g_rtcBaseUnix;
-			g_ramFs[sub] = d;
+			auto d = std::make_shared<RamNode>();
+			d->isDir = true;
+			d->mtimeSec = g_rtcBaseUnix;
+			g_ramFs[sub] = std::move(d);
 		}
 		if (next == std::string::npos) break;
 		pos = next;
@@ -159,10 +164,10 @@ void chimeraRamFsPutFile(const std::string& raw, const uint8_t* data, size_t len
 	if (slash != std::string::npos && slash > 0) {
 		chimeraRamFsMkdirP(p.substr(0, slash));
 	}
-	RamNode node;
-	node.isDir = false;
-	node.mtimeSec = g_rtcBaseUnix + g_virtualMicros / 1000000ULL;
-	if (data && len) node.data.assign(data, data + len);
+	auto node = std::make_shared<RamNode>();
+	node->isDir = false;
+	node->mtimeSec = g_rtcBaseUnix + g_virtualMicros / 1000000ULL;
+	if (data && len) node->data.assign(data, data + len);
 	g_ramFs[p] = std::move(node);
 }
 
@@ -174,10 +179,10 @@ uint64_t chimeraRamFsDigest() {
 	};
 	for (const auto& kv : g_ramFs) {
 		mix(kv.first.data(), kv.first.size());
-		uint8_t d = kv.second.isDir ? 1 : 0;
+		uint8_t d = kv.second->isDir ? 1 : 0;
 		mix(&d, 1);
-		if (!kv.second.isDir && !kv.second.data.empty()) {
-			mix(kv.second.data.data(), kv.second.data.size());
+		if (!kv.second->isDir && !kv.second->data.empty()) {
+			mix(kv.second->data.data(), kv.second->data.size());
 		}
 	}
 	return h;
@@ -212,18 +217,18 @@ std::vector<uint8_t> chimeraRamFsExportZipBytes() {
 	const size_t prefixLen = strlen(CHIMERA_RAM_ROOT) + 1;
 
 	for (const auto& kv : g_ramFs) {
-		if (kv.second.isDir || kv.first.size() <= prefixLen) continue;
+		if (kv.second->isDir || kv.first.size() <= prefixLen) continue;
 		std::string rel = kv.first.substr(prefixLen);
 		uint32_t off = (uint32_t)out.size();
-		uint32_t sz = (uint32_t)kv.second.data.size();
-		uint32_t crc = crc32Bytes(kv.second.data.data(), sz);
+		uint32_t sz = (uint32_t)kv.second->data.size();
+		uint32_t crc = crc32Bytes(kv.second->data.data(), sz);
 		put32(out, 0x04034b50u); // local file header
 		put16(out, 20); put16(out, 0); put16(out, 0); // stored
 		put16(out, 0); put16(out, 0x0021); // fixed DOS time/date 1980-01-01
 		put32(out, crc); put32(out, sz); put32(out, sz);
 		put16(out, (uint16_t)rel.size()); put16(out, 0);
 		out.insert(out.end(), rel.begin(), rel.end());
-		out.insert(out.end(), kv.second.data.begin(), kv.second.data.end());
+		out.insert(out.end(), kv.second->data.begin(), kv.second->data.end());
 		cd.push_back({rel, crc, sz, off});
 	}
 	uint32_t cdOff = (uint32_t)out.size();
@@ -346,15 +351,15 @@ bool chimeraZipListFiles(const char* zipPath, std::vector<std::string>& outFiles
 	return true;
 }
 
-static int allocRamFd(const std::string& path, int flags) {
+static int allocRamFd(const std::shared_ptr<RamNode>& node, int flags) {
 	for (size_t i = 0; i < g_ramFds.size(); i++) {
 		if (!g_ramFds[i].active) {
-			g_ramFds[i] = {true, path, 0, flags};
+			g_ramFds[i] = {true, node, 0, flags};
 			return RAM_FD_BASE + (int)i;
 		}
 	}
 	int id = (int)g_ramFds.size();
-	g_ramFds.push_back({true, path, 0, flags});
+	g_ramFds.push_back({true, node, 0, flags});
 	return RAM_FD_BASE + id;
 }
 
@@ -369,29 +374,30 @@ int Platform::open(const char* raw, int flags, int mode) {
 	std::string p = normPath(raw);
 	if (isRamPath(p)) {
 		auto it = g_ramFs.find(p);
+		std::shared_ptr<RamNode> node;
 		if (it == g_ramFs.end()) {
 			if (!(flags & O_CREAT)) { errno = ENOENT; return -1; }
 			size_t slash = p.rfind('/');
 			if (slash != std::string::npos && slash > 0) {
 				auto pit = g_ramFs.find(p.substr(0, slash));
-				if (pit == g_ramFs.end() || !pit->second.isDir) { errno = ENOENT; return -1; }
+				if (pit == g_ramFs.end() || !pit->second->isDir) { errno = ENOENT; return -1; }
 			}
-			RamNode node;
-			node.isDir = false;
-			node.mtimeSec = g_rtcBaseUnix + g_virtualMicros / 1000000ULL;
-			g_ramFs[p] = std::move(node);
+			node = std::make_shared<RamNode>();
+			node->isDir = false;
+			node->mtimeSec = g_rtcBaseUnix + g_virtualMicros / 1000000ULL;
+			g_ramFs[p] = node;
 		} else {
+			node = it->second;
 			if ((flags & O_CREAT) && (flags & O_EXCL)) { errno = EEXIST; return -1; }
-			if (it->second.isDir && ((flags & O_ACCMODE) != O_RDONLY)) { errno = EISDIR; return -1; }
-			if ((flags & O_TRUNC) && !it->second.isDir) {
-				it->second.data.clear();
-				it->second.mtimeSec = g_rtcBaseUnix + g_virtualMicros / 1000000ULL;
+			if (node->isDir && ((flags & O_ACCMODE) != O_RDONLY)) { errno = EISDIR; return -1; }
+			if ((flags & O_TRUNC) && !node->isDir) {
+				node->data.clear();
+				node->mtimeSec = g_rtcBaseUnix + g_virtualMicros / 1000000ULL;
 			}
 		}
-		int fd = allocRamFd(p, flags);
+		int fd = allocRamFd(node, flags);
 		if (flags & O_APPEND) {
-			auto& n = g_ramFs[p];
-			g_ramFds[fd - RAM_FD_BASE].pos = (int64_t)n.data.size();
+			g_ramFds[fd - RAM_FD_BASE].pos = (int64_t)node->data.size();
 		}
 		return fd;
 	}
@@ -421,10 +427,10 @@ int Platform::stat(const char* raw, Stat* buf) {
 		auto it = g_ramFs.find(p);
 		if (it == g_ramFs.end()) { errno = ENOENT; return -1; }
 		memset(buf, 0, sizeof(*buf));
-		buf->st_mode = it->second.isDir ? (S_IFDIR | 0755) : (S_IFREG | 0755);
+		buf->st_mode = it->second->isDir ? (S_IFDIR | 0755) : (S_IFREG | 0755);
 		buf->st_nlink = 1;
-		buf->st_size = it->second.isDir ? 4096 : (off_t)it->second.data.size();
-		buf->st_mtime = (time_t)it->second.mtimeSec;
+		buf->st_size = it->second->isDir ? 4096 : (off_t)it->second->data.size();
+		buf->st_mtime = (time_t)it->second->mtimeSec;
 		buf->st_atime = buf->st_mtime;
 		buf->st_ctime = buf->st_mtime;
 		return 0;
@@ -437,7 +443,7 @@ int Platform::unlink(const char* raw) {
 	if (isRamPath(p)) {
 		auto it = g_ramFs.find(p);
 		if (it == g_ramFs.end()) { errno = ENOENT; return -1; }
-		if (it->second.isDir) { errno = EISDIR; return -1; }
+		if (it->second->isDir) { errno = EISDIR; return -1; }
 		g_ramFs.erase(it);
 		return 0;
 	}
@@ -452,9 +458,9 @@ int Platform::rename(const char* rawFrom, const char* rawTo) {
 		auto it = g_ramFs.find(f);
 		if (it == g_ramFs.end()) { errno = ENOENT; return -1; }
 		if (f == t) return 0;
-		if (it->second.isDir) {
+		if (it->second->isDir) {
 			std::string fPrefix = f + "/";
-			std::vector<std::pair<std::string, RamNode>> moved;
+			std::vector<std::pair<std::string, std::shared_ptr<RamNode>>> moved;
 			for (auto jt = g_ramFs.begin(); jt != g_ramFs.end(); ) {
 				if (jt->first == f || jt->first.compare(0, fPrefix.size(), fPrefix) == 0) {
 					std::string np = t + jt->first.substr(f.size());
@@ -466,12 +472,9 @@ int Platform::rename(const char* rawFrom, const char* rawTo) {
 			}
 			for (auto& kv : moved) g_ramFs[kv.first] = std::move(kv.second);
 		} else {
-			RamNode node = std::move(it->second);
+			auto node = std::move(it->second);
 			g_ramFs.erase(it);
 			g_ramFs[t] = std::move(node);
-		}
-		for (auto& ofd : g_ramFds) {
-			if (ofd.active && ofd.path == f) ofd.path = t;
 		}
 		return 0;
 	}
@@ -483,8 +486,10 @@ int Platform::mkdir(const char* raw) {
 	std::string p = normPath(raw);
 	if (isRamPath(p)) {
 		if (g_ramFs.count(p)) { errno = EEXIST; return -1; }
-		RamNode d; d.isDir = true; d.mtimeSec = g_rtcBaseUnix + g_virtualMicros / 1000000ULL;
-		g_ramFs[p] = d;
+		auto d = std::make_shared<RamNode>();
+		d->isDir = true;
+		d->mtimeSec = g_rtcBaseUnix + g_virtualMicros / 1000000ULL;
+		g_ramFs[p] = std::move(d);
 		return 0;
 	}
 	errno = EROFS;
@@ -496,7 +501,7 @@ int Platform::rmdir(const char* raw) {
 	if (isRamPath(p)) {
 		auto it = g_ramFs.find(p);
 		if (it == g_ramFs.end()) { errno = ENOENT; return -1; }
-		if (!it->second.isDir) { errno = ENOTDIR; return -1; }
+		if (!it->second->isDir) { errno = ENOTDIR; return -1; }
 		std::string prefix = p + "/";
 		for (const auto& kv : g_ramFs) {
 			if (kv.first.compare(0, prefix.size(), prefix) == 0) { errno = ENOTEMPTY; return -1; }
@@ -529,7 +534,7 @@ int Platform::utime(const char* raw, Utimbuf* times) {
 	if (isRamPath(p)) {
 		auto it = g_ramFs.find(p);
 		if (it == g_ramFs.end()) { errno = ENOENT; return -1; }
-		it->second.mtimeSec = times ? (uint64_t)times->modtime : (g_rtcBaseUnix + g_virtualMicros / 1000000ULL);
+		it->second->mtimeSec = times ? (uint64_t)times->modtime : (g_rtcBaseUnix + g_virtualMicros / 1000000ULL);
 		return 0;
 	}
 	return 0;
@@ -543,7 +548,7 @@ void Platform::listNodes(BString nativePath, std::vector<ListNodeResult>& result
 		if (kv.first.size() > prefix.size() && kv.first.compare(0, prefix.size(), prefix) == 0) {
 			std::string rest = kv.first.substr(prefix.size());
 			if (rest.find('/') == std::string::npos) {
-				results.push_back(ListNodeResult(BString::copy(rest.c_str()), kv.second.isDir));
+				results.push_back(ListNodeResult(BString::copy(rest.c_str()), kv.second->isDir));
 			}
 		}
 	}
@@ -551,9 +556,8 @@ void Platform::listNodes(BString nativePath, std::vector<ListNodeResult>& result
 
 S64 Platform::readFd(int fd, void* buf, size_t len) {
 	if (RamOpenFd* r = getRamFd(fd)) {
-		auto it = g_ramFs.find(r->path);
-		if (it == g_ramFs.end()) { errno = EBADF; return -1; }
-		const auto& data = it->second.data;
+		if (!r->node) { errno = EBADF; return -1; }
+		const auto& data = r->node->data;
 		if (r->pos < 0 || (size_t)r->pos >= data.size()) return 0;
 		size_t avail = data.size() - (size_t)r->pos;
 		size_t n = std::min(len, avail);
@@ -566,16 +570,15 @@ S64 Platform::readFd(int fd, void* buf, size_t len) {
 
 S64 Platform::writeFd(int fd, const void* buf, size_t len) {
 	if (RamOpenFd* r = getRamFd(fd)) {
-		auto it = g_ramFs.find(r->path);
-		if (it == g_ramFs.end()) { errno = EBADF; return -1; }
-		auto& data = it->second.data;
+		if (!r->node) { errno = EBADF; return -1; }
+		auto& data = r->node->data;
 		if (r->flags & O_APPEND) r->pos = (int64_t)data.size();
 		if (r->pos < 0) r->pos = 0;
 		size_t endPos = (size_t)r->pos + len;
 		if (endPos > data.size()) data.resize(endPos, 0);
 		if (len) memcpy(data.data() + r->pos, buf, len);
 		r->pos = (int64_t)endPos;
-		it->second.mtimeSec = g_rtcBaseUnix + g_virtualMicros / 1000000ULL;
+		r->node->mtimeSec = g_rtcBaseUnix + g_virtualMicros / 1000000ULL;
 		return (S64)len;
 	}
 	return (S64)::write(fd, buf, len);
@@ -584,13 +587,12 @@ S64 Platform::writeFd(int fd, const void* buf, size_t len) {
 S64 Platform::pwriteFd(int fd, const void* buf, size_t len, S64 offset) {
 	if (RamOpenFd* r = getRamFd(fd)) {
 		if (offset < 0) { errno = EINVAL; return -1; }
-		auto it = g_ramFs.find(r->path);
-		if (it == g_ramFs.end()) { errno = EBADF; return -1; }
-		auto& data = it->second.data;
+		if (!r->node) { errno = EBADF; return -1; }
+		auto& data = r->node->data;
 		size_t endPos = (size_t)offset + len;
 		if (endPos > data.size()) data.resize(endPos, 0);
 		if (len) memcpy(data.data() + offset, buf, len);
-		it->second.mtimeSec = g_rtcBaseUnix + g_virtualMicros / 1000000ULL;
+		r->node->mtimeSec = g_rtcBaseUnix + g_virtualMicros / 1000000ULL;
 		return (S64)len;
 	}
 	return (S64)::pwrite(fd, buf, len, (off_t)offset);
@@ -598,11 +600,10 @@ S64 Platform::pwriteFd(int fd, const void* buf, size_t len, S64 offset) {
 
 S64 Platform::seekFd(int fd, S64 offset, int whence) {
 	if (RamOpenFd* r = getRamFd(fd)) {
-		auto it = g_ramFs.find(r->path);
-		if (it == g_ramFs.end()) { errno = EBADF; return -1; }
+		if (!r->node) { errno = EBADF; return -1; }
 		int64_t base = 0;
 		if (whence == SEEK_CUR) base = r->pos;
-		else if (whence == SEEK_END) base = (int64_t)it->second.data.size();
+		else if (whence == SEEK_END) base = (int64_t)r->node->data.size();
 		else if (whence != SEEK_SET) { errno = EINVAL; return -1; }
 		int64_t np = base + offset;
 		if (np < 0) { errno = EINVAL; return -1; }
@@ -615,10 +616,9 @@ S64 Platform::seekFd(int fd, S64 offset, int whence) {
 int Platform::truncateFd(int fd, S64 len) {
 	if (RamOpenFd* r = getRamFd(fd)) {
 		if (len < 0) { errno = EINVAL; return -1; }
-		auto it = g_ramFs.find(r->path);
-		if (it == g_ramFs.end()) { errno = EBADF; return -1; }
-		it->second.data.resize((size_t)len, 0);
-		it->second.mtimeSec = g_rtcBaseUnix + g_virtualMicros / 1000000ULL;
+		if (!r->node) { errno = EBADF; return -1; }
+		r->node->data.resize((size_t)len, 0);
+		r->node->mtimeSec = g_rtcBaseUnix + g_virtualMicros / 1000000ULL;
 		return 0;
 	}
 	return ::ftruncate(fd, (off_t)len);
@@ -627,7 +627,7 @@ int Platform::truncateFd(int fd, S64 len) {
 int Platform::closeFd(int fd) {
 	if (RamOpenFd* r = getRamFd(fd)) {
 		r->active = false;
-		r->path.clear();
+		r->node.reset();
 		return 0;
 	}
 	return ::close(fd);
@@ -635,10 +635,9 @@ int Platform::closeFd(int fd) {
 
 int Platform::allocateFd(int fd, U64 offset, U64 len) {
 	if (RamOpenFd* r = getRamFd(fd)) {
-		auto it = g_ramFs.find(r->path);
-		if (it == g_ramFs.end()) return EBADF;
+		if (!r->node) return EBADF;
 		size_t endPos = (size_t)(offset + len);
-		if (endPos > it->second.data.size()) it->second.data.resize(endPos, 0);
+		if (endPos > r->node->data.size()) r->node->data.resize(endPos, 0);
 		return 0;
 	}
 	return 0;
@@ -692,8 +691,25 @@ class ChimeraNativeInput : public KNativeInput {
 public:
 	U32 w = 640, h = 480;
 	int mx = 320, my = 240;
-	U32 modifiers = 0;
+	U32 btnMask = 0;
+	U32 keyModMask = 0;
+	bool lshiftDown = false, rshiftDown = false;
+	bool lctrlDown = false, rctrlDown = false;
+	bool laltDown = false, raltDown = false;
+	bool capsLock = false, numLock = false, scrollLock = false;
 	std::vector<ChimeraInputEvent> queue;
+
+	void resetState() {
+		mx = (int)w / 2;
+		my = (int)h / 2;
+		btnMask = 0;
+		keyModMask = 0;
+		lshiftDown = rshiftDown = false;
+		lctrlDown = rctrlDown = false;
+		laltDown = raltDown = false;
+		capsLock = numLock = scrollLock = false;
+		queue.clear();
+	}
 
 	void setScreenSize(U32 cx, U32 cy) override { w = cx; h = cy; }
 	U32 screenWidth() override { return w; }
@@ -734,18 +750,44 @@ public:
 		mx = std::clamp(x, 0, (int)w - 1);
 		my = std::clamp(y, 0, (int)h - 1);
 		U32 bit = (button == 0) ? NATIVE_LEFT_BUTTON_MASK : (button == 1 ? NATIVE_MIDDLE_BUTTON_MASK : NATIVE_RIGHT_BUTTON_MASK);
-		if (down) modifiers |= bit; else modifiers &= ~bit;
-		if (XServer* s = XServer::getServer(true)) s->mouseButton(down, button, mx, my);
+		if (down) btnMask |= bit; else btnMask &= ~bit;
+		// Chimera buttons 0/1/2 are Left/Middle/Right, which map directly to X11 buttons 1/2/3.
+		if (XServer* s = XServer::getServer(true)) s->mouseButton(button + 1, mx, my, down != 0);
 		return true;
 	}
 	bool key(U32 sdlScanCode, U32, U32 down) override {
-		if (XServer* s = XServer::getServer(true)) s->key(sdlScanCode, down != 0);
+		if (XServer* s = XServer::getServer(true)) {
+			U32 x11Key = XKeyboard::sdl2x11(sdlScanCode);
+			if (x11Key) {
+				s->key(x11Key, down != 0);
+			}
+		}
+		const bool pressed = (down != 0);
+		switch (sdlScanCode) {
+			case SDL_SCANCODE_LSHIFT: lshiftDown = pressed; break;
+			case SDL_SCANCODE_RSHIFT: rshiftDown = pressed; break;
+			case SDL_SCANCODE_LCTRL: lctrlDown = pressed; break;
+			case SDL_SCANCODE_RCTRL: rctrlDown = pressed; break;
+			case SDL_SCANCODE_LALT: laltDown = pressed; break;
+			case SDL_SCANCODE_RALT: raltDown = pressed; break;
+			case SDL_SCANCODE_CAPSLOCK: if (pressed) capsLock = !capsLock; break;
+			case SDL_SCANCODE_NUMLOCKCLEAR: if (pressed) numLock = !numLock; break;
+			case SDL_SCANCODE_SCROLLLOCK: if (pressed) scrollLock = !scrollLock; break;
+			default: break;
+		}
+		keyModMask = 0;
+		if (lshiftDown || rshiftDown) keyModMask |= NATIVE_SHIFT_MASK;
+		if (lctrlDown || rctrlDown) keyModMask |= NATIVE_CONTROL_MASK;
+		if (laltDown || raltDown) keyModMask |= NATIVE_ALT_MASK;
+		if (capsLock) keyModMask |= NATIVE_CAPS_MASK;
+		if (numLock) keyModMask |= NATIVE_NUM_MASK;
+		if (scrollLock) keyModMask |= NATIVE_SCROLL_MASK;
 		return true;
 	}
 	bool getMousePos(int* x, int* y, bool) override { if (x) *x = mx; if (y) *y = my; return true; }
 	void setMousePos(int x, int y) override { mx = x; my = y; }
 	void setMouseConfinement(bool) override {}
-	U32 getInputModifiers() override { return modifiers; }
+	U32 getInputModifiers() override { return btnMask | keyModMask; }
 	void runOnUiThread(std::function<void()> cb) override { if (cb) cb(); }
 };
 
@@ -842,6 +884,10 @@ const uint8_t* chimeraScreenBgra() {
 uint32_t chimeraScreenWidth() { return g_screen ? g_screen->w : 640; }
 uint32_t chimeraScreenHeight() { return g_screen ? g_screen->h : 480; }
 
+void chimeraInputResetAll() {
+	g_inputPolled = false;
+	if (g_input) g_input->resetState();
+}
 void chimeraInputResetFrame() { g_inputPolled = false; }
 void chimeraInputPushKey(uint32_t sdlScancode, bool down) {
 	if (g_input) g_input->queue.push_back({ChimeraInputEvent::Key, sdlScancode, down, 0, 0});
