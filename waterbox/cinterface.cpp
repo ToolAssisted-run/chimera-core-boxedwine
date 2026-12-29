@@ -169,7 +169,7 @@ static bool endsWithCI(const std::string& s, const char* suffix) {
 static char g_loadError[512] = "";
 static bool g_running = false;
 static uint64_t g_frameCount = 0;
-static uint32_t g_cpuMhz = 100;
+static uint32_t g_cpuMhz = 500;
 static std::string g_winVer = "win98";
 static std::string g_autoDllOverrides;
 static std::string g_userDllOverrides;
@@ -398,7 +398,7 @@ int Init() {
 	std::string program;
 	std::string arguments;
 	std::string dllOverrides;
-	std::string cpuMhzStr = "100";
+	std::string cpuMhzStr = "500";
 	std::string rtcStr = "946684800";
 
 	jsonGetString(settingsJson, "resolution", resolution);
@@ -413,7 +413,7 @@ int Init() {
 
 	g_winVer = winVer;
 	g_userDllOverrides = dllOverrides;
-	g_cpuMhz = (uint32_t)std::clamp((int)strtol(cpuMhzStr.c_str(), nullptr, 10), 10, 1000);
+	g_cpuMhz = (uint32_t)std::clamp((int)strtol(cpuMhzStr.c_str(), nullptr, 10), 10, 2000);
 	uint64_t rtcStart = (uint64_t)strtoull(rtcStr.c_str(), nullptr, 10);
 
 	// Resolve slots
@@ -500,9 +500,14 @@ int Init() {
 	argvStr.push_back(bppStr);
 	argvStr.push_back("-nosound"); // audio is still mixed deterministically via KDspAudio
 	argvStr.push_back("-env");
-	argvStr.push_back("WINEDEBUG=-all");
+	argvStr.push_back("WINEDEBUG=fixme-all");
 	if (renderer == "osmesa") {
-		argvStr.push_back("-mesa");
+#ifdef BOXEDWINE_OPENGL_OSMESA
+		argvStr.push_back("-opengl");
+		argvStr.push_back("osmesa");
+#else
+		fprintf(stderr, "boxedwine: software OpenGL (OSMesa) is not built into this package; using GDI\n");
+#endif
 	}
 	std::vector<std::string> orderedRootfs = orderRootfsZips(rootfsPaths);
 	for (const auto& rp : orderedRootfs) {
@@ -710,10 +715,11 @@ void FrameAdvance(uint64_t buttons) {
 
 	KNativeSystem::getCurrentInput()->processEvents();
 
-	// Advance exactly 1/60s of virtual time (16666/16667 us alternating)
+	// Advance exactly 1/60s of virtual time (16666/16667 us alternating).
+	// 1 MHz = 1,000 instructions per 1,000 us (1 ms) quantum.
 	g_frameCount++;
 	uint64_t frameEndMicros = (g_frameCount * 1000000ULL) / 60ULL;
-	uint32_t instPerQuantum = std::max(500u, g_cpuMhz * 100u);
+	uint32_t instPerQuantum = std::max(10000u, g_cpuMhz * 1000u);
 	uint32_t microsPerQuantum = 1000u;
 	chimeraStepFrame(frameEndMicros, instPerQuantum, microsPerQuantum);
 

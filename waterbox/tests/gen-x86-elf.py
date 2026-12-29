@@ -134,6 +134,13 @@ def build_elf() -> bytes:
     a.mov_r32_imm32(0, 6)
     a.int80()
 
+    # 2b. getrandom(data_va+0x5C, 8, 0) -> eax=355
+    a.mov_r32_imm32(0, 355)
+    a.mov_r32_imm32(3, data_va + 0x5C)
+    a.mov_r32_imm32(1, 8)
+    a.mov_r32_imm32(2, 0)
+    a.int80()
+
     # 3. Optional seed read: /tmp/seed.bin -> data_va+0x50
     a.mov_r32_imm32(0, 5)
     a.mov_r32_imm32(3, data_va + 0x10)
@@ -165,7 +172,8 @@ def build_elf() -> bytes:
     a.emit(b"\x47")  # inc edi
     a.mov_m32_r32(data_va + 0x58, 7)
 
-    # Write 28-byte record to /tmp/out.bin
+    # Write 40-byte record to /tmp/out.bin, then touch with utime(NULL) and
+    # stat64("/tmp/out.bin") so data_va+0x64 captures virtual st_mtime.
     a.mov_r32_imm32(0, 5)
     a.mov_r32_imm32(3, data_va + 0x20)
     a.mov_r32_imm32(1, 0x241)
@@ -174,7 +182,35 @@ def build_elf() -> bytes:
     a.emit(b"\x89\xC3")
     a.mov_r32_imm32(0, 4)
     a.mov_r32_imm32(1, data_va + 0x40)
-    a.mov_r32_imm32(2, 28)
+    a.mov_r32_imm32(2, 40)
+    a.int80()
+    a.mov_r32_imm32(0, 6)
+    a.int80()
+
+    # utime("/tmp/out.bin", NULL) -> eax=30, ebx=path, ecx=0
+    a.mov_r32_imm32(0, 30)
+    a.mov_r32_imm32(3, data_va + 0x20)
+    a.mov_r32_imm32(1, 0)
+    a.int80()
+
+    # stat64("/tmp/out.bin", data_va+0x180) -> eax=195; st_mtime is at +72 (0x48)
+    a.mov_r32_imm32(0, 195)
+    a.mov_r32_imm32(3, data_va + 0x20)
+    a.mov_r32_imm32(1, data_va + 0x180)
+    a.int80()
+    a.mov_r32_m32(0, data_va + 0x180 + 72)
+    a.mov_m32_r32(data_va + 0x64, 0)
+
+    # Re-write record with captured st_mtime
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, data_va + 0x20)
+    a.mov_r32_imm32(1, 0x241)
+    a.mov_r32_imm32(2, 0o644)
+    a.int80()
+    a.emit(b"\x89\xC3")
+    a.mov_r32_imm32(0, 4)
+    a.mov_r32_imm32(1, data_va + 0x40)
+    a.mov_r32_imm32(2, 40)
     a.int80()
     a.mov_r32_imm32(0, 6)
     a.int80()
@@ -205,7 +241,7 @@ def build_elf() -> bytes:
 
     # nanosleep(16 ms)
     a.mov_r32_imm32(0, 162)
-    a.mov_r32_imm32(3, data_va + 0x60)
+    a.mov_r32_imm32(3, data_va + 0x70)
     a.mov_r32_imm32(1, 0)
     a.int80()
     a.jmp("loop")
@@ -218,7 +254,7 @@ def build_elf() -> bytes:
         (0x30, b"/dev/fb0\x00"),
     ]:
         data[off:off + len(s)] = s
-    struct.pack_into("<II", data, 0x60, 0, 16_000_000)
+    struct.pack_into("<II", data, 0x70, 0, 16_000_000)
     return pack_elf32(a.finalize(), bytes(data), data_off, 0x800)
 
 
@@ -246,9 +282,11 @@ def build_wine_probe() -> bytes:
     s_nl = add_str(b"\n\x00")
     s_missing = add_str(b"MISSING\n\x00")
     s_env_prefix = add_str(b"WINEDLLOVERRIDES=")
+    s_dbg_prefix = add_str(b"WINEDEBUG=")
     s_lbl_cwd = add_str(b"cwd=\x00")
     s_lbl_arg1 = add_str(b"arg1=\x00")
     s_lbl_env = add_str(b"env=\x00")
+    s_lbl_dbg = add_str(b"winedebug=\x00")
     s_lbl_cbase = add_str(b"c_base=\x00")
     s_lbl_ovr = add_str(b"override=\x00")
     s_lbl_comp = add_str(b"comp=\x00")
@@ -340,6 +378,34 @@ def build_wine_probe() -> bytes:
     a.mov_r32_imm32(6, s_missing)
     a.call("write_cstr")
     a.label("after_env")
+
+    # 3b. winedebug=<WINEDEBUG=...>
+    a.mov_r32_imm32(6, s_lbl_dbg)
+    a.call("write_cstr")
+    a.mov_r32_m32(0, v_saved_esp)        # eax = initial esp
+    a.emit(b"\x8B\x08")                  # mov ecx, [eax] (argc)
+    a.emit(b"\x8D\x5C\x88\x08")          # lea ebx, [eax + ecx*4 + 8] (envp)
+    a.label("dbg_loop")
+    a.emit(b"\x8B\x33")                  # mov esi, [ebx]
+    a.emit(b"\x85\xF6")                  # test esi, esi
+    a.jcc(0x84, "dbg_missing")           # je dbg_missing
+    a.emit(b"\x56")                      # push esi
+    a.mov_r32_imm32(7, s_dbg_prefix)     # mov edi, "WINEDEBUG="
+    a.mov_r32_imm32(1, 10)               # mov ecx, 10
+    a.emit(b"\xFC\xF3\xA6")              # cld; repe cmpsb
+    a.emit(b"\x5E")                      # pop esi
+    a.jcc(0x84, "dbg_found")             # je dbg_found
+    a.emit(b"\x83\xC3\x04")              # add ebx, 4
+    a.jmp("dbg_loop")
+    a.label("dbg_found")
+    a.call("write_cstr")
+    a.mov_r32_imm32(6, s_nl)
+    a.call("write_cstr")
+    a.jmp("after_dbg")
+    a.label("dbg_missing")
+    a.mov_r32_imm32(6, s_missing)
+    a.call("write_cstr")
+    a.label("after_dbg")
 
     # 4..7. File checks: dosdevices/c: symlink, layered override, companion DLL, relative argv[1]
     a.mov_r32_imm32(6, s_lbl_cbase)
@@ -482,14 +548,32 @@ def build_wine_probe() -> bytes:
     return pack_elf32(a.finalize(), bytes(data), data_off, 0x1600)
 
 
+def build_cpu_burn() -> bytes:
+    """Tight 32-bit x86 CPU loop with zero syscalls, for verifying the per-frame
+    virtual MHz instruction budget."""
+    data_off = 0x0400
+    a = Asm32(VADDR + 0x80)
+    a.mov_r32_imm32(0, 0)
+    a.label("spin")
+    a.emit(b"\x40")  # inc eax
+    a.emit(b"\x40")  # inc eax
+    a.emit(b"\x40")  # inc eax
+    a.emit(b"\x40")  # inc eax
+    a.jmp("spin")
+    return pack_elf32(a.finalize(), b"\x00" * 64, data_off, 0x500)
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--wine-probe":
         out_path = sys.argv[2]
         blob = build_wine_probe()
+    elif len(sys.argv) == 3 and sys.argv[1] == "--cpu-burn":
+        out_path = sys.argv[2]
+        blob = build_cpu_burn()
     elif len(sys.argv) == 2 and not sys.argv[1].startswith("-"):
         out_path = sys.argv[1]
         blob = build_elf()
     else:
-        sys.exit("usage: gen-x86-elf.py [--wine-probe] <out.elf>")
+        sys.exit("usage: gen-x86-elf.py [--wine-probe|--cpu-burn] <out.elf>")
     with open(out_path, "wb") as f:
         f.write(blob)

@@ -88,10 +88,16 @@ printf '{"game":["test.elf"]}' > "$d_rtc/slots"
 printf '{"resolution":"320x240","rtc_start":1262304000}' > "$d_rtc/settings"
 n_rtc="$(run_nat "$d_rtc" --frames 10)"
 w_rtc="$(run_wbx "$d_rtc" --frames 10 --export-save "$work/exp_rtc")"
-t1="$(python3 -c 'import struct,zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); b=z.read("tmp/out.bin"); print(struct.unpack_from("<I",b,0)[0], b[8:16].hex())' "$work/exp_w/overlay.zip")"
-t2="$(python3 -c 'import struct,zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); b=z.read("tmp/out.bin"); print(struct.unpack_from("<I",b,0)[0], b[8:16].hex())' "$work/exp_rtc/overlay.zip")"
-if [ "$w_stall" = "$w_out" ] && [ "$w_rtc" = "$n_rtc" ] && [ "${t1%% *}" = "946684800" ] && [ "${t2%% *}" = "1262304000" ] && [ "${t1#* }" = "${t2#* }" ]; then
-	report "time:virtual" PASS "250 ms stall invariant; gettimeofday matches rtc_start ($t1 vs $t2); /dev/urandom deterministic"
+t1="$(python3 -c 'import struct,zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); b=z.read("tmp/out.bin"); print(struct.unpack_from("<I",b,0)[0], struct.unpack_from("<I",b,36)[0], b[8:16].hex(), b[28:36].hex())' "$work/exp_w/overlay.zip")"
+t2="$(python3 -c 'import struct,zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); b=z.read("tmp/out.bin"); print(struct.unpack_from("<I",b,0)[0], struct.unpack_from("<I",b,36)[0], b[8:16].hex(), b[28:36].hex())' "$work/exp_rtc/overlay.zip")"
+read -r t1_tod t1_utime t1_urand t1_getrand <<EOF
+$t1
+EOF
+read -r t2_tod t2_utime t2_urand t2_getrand <<EOF
+$t2
+EOF
+if [ "$w_stall" = "$w_out" ] && [ "$w_rtc" = "$n_rtc" ] && [ "$t1_tod" = "946684800" ] && [ "$t2_tod" = "1262304000" ] && [ "$t1_utime" = "946684800" ] && [ "$t2_utime" = "1262304000" ] && [ "$t1_urand" = "$t2_urand" ] && [ "$t1_getrand" = "$t2_getrand" ]; then
+	report "time:virtual" PASS "250 ms stall invariant; gettimeofday & utime(NULL) match rtc_start; /dev/urandom & getrandom deterministic"
 else
 	report "time:virtual" FAIL "stall_eq=$([ "$w_stall" = "$w_out" ] && echo yes || echo no) t1=[$t1] t2=[$t2]"
 fi
@@ -192,6 +198,7 @@ def need(sub, label):
         errs.append(f"missing {label}")
 need("cwd=/home/username/.wine/drive_c/app/SubApp\n", "cwd")
 need("arg1=smbx.exe\n", "arg1")
+need("winedebug=WINEDEBUG=fixme-all\n", "WINEDEBUG=fixme-all")
 need("c_base=FROM_TINYCORE\n", "dosdevices/c: symlink")
 need("override=FROM_RUNTIME_LAYER\n", "runtime rootfs layer override")
 need("comp=COMPANION_VB6\n", "companion msvbvm60.dll in system32")
@@ -258,6 +265,35 @@ if [ -n "$w_fw" ] && [ "$n_fw" = "$w_fw" ] && cmp -s "$work/exp_fw_n/overlay.zip
 	report "wine:exe-and-fw" PASS "standalone .exe + companion DLL + rootfs.zip firmware fallback pass identically"
 else
 	report "wine:exe-and-fw" FAIL "eq=$([ "$n_fw" = "$w_fw" ] && echo yes || echo no) probe=[$fw_check]"
+fi
+
+# 10. Selecting renderer=osmesa launches cleanly (never fails with invalid "-mesa" arg)
+d_mesa="$work/wine_mesa"
+mkdir -p "$d_mesa"
+cp "$d_fw/rootfs.zip" "$d_fw/demo.exe" "$d_fw/msvbvm60.dll" "$d_fw/slots" "$d_mesa/"
+printf '{"resolution":"320x240","renderer":"osmesa"}' > "$d_mesa/settings"
+n_mesa="$(run_nat "$d_mesa" --frames 4 2>/dev/null || true)"
+w_mesa="$(run_wbx "$d_mesa" --frames 4 2>/dev/null || true)"
+if [ -n "$w_mesa" ] && [ "$n_mesa" = "$w_mesa" ]; then
+	report "wine:osmesa-flag" PASS "renderer=osmesa launches cleanly (native == sandbox)"
+else
+	report "wine:osmesa-flag" FAIL "native=[$n_mesa] wbx=[$w_mesa]"
+fi
+
+# 11. Virtual MHz instruction budget: 100 MHz runs ~100,000 inst/ms (~16.6M inst in 10 frames)
+python3 "$gen" --cpu-burn "$work/burn.elf"
+d_cpu="$work/cpu_budget"
+mkdir -p "$d_cpu"
+cp "$work/burn.elf" "$d_cpu/burn.elf"
+printf '{"game":["burn.elf"]}' > "$d_cpu/slots"
+printf '{"resolution":"320x240","cpu_mhz":100}' > "$d_cpu/settings"
+n_cpu="$(run_nat "$d_cpu" --frames 10)"
+w_cpu="$(run_wbx "$d_cpu" --frames 10)"
+cpu_ticks="$(printf '%s' "$w_cpu" | sed -n 's/.*ticks=\([0-9]*\).*/\1/p')"
+if [ -n "$w_cpu" ] && [ "$n_cpu" = "$w_cpu" ] && [ "${cpu_ticks:-0}" -ge 10000000 ]; then
+	report "cpu:mhz-budget" PASS "10 frames at 100 MHz executed $cpu_ticks instructions (native == sandbox)"
+else
+	report "cpu:mhz-budget" FAIL "ticks=${cpu_ticks:-0} (expected >= 10000000) native=[$n_cpu] wbx=[$w_cpu]"
 fi
 
 echo

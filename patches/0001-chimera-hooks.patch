@@ -38,6 +38,19 @@ index 7750c302..81548ee0 100644
  };
  
  #include <string.h>
+diff --git a/source/emulation/cpu/normal/normal_other.h b/source/emulation/cpu/normal/normal_other.h
+index dda83886..f6cfc9d4 100644
+--- a/source/emulation/cpu/normal/normal_other.h
++++ b/source/emulation/cpu/normal/normal_other.h
+@@ -320,7 +320,7 @@ void OPCALL normal_std(CPU* cpu, DecodedOp* op) {
+     cpu->addFlag(DF);
+     NEXT();
+ }
+-#if defined(BOXEDWINE_MSVC) && (defined(_M_X64) || defined(_M_IX86))
++#if defined(BOXEDWINE_MSVC) && (defined(_M_X64) || defined(_M_IX86)) && !defined(CHIMERA_CORE)
+ #include <intrin.h>
+ void OPCALL normal_rdtsc(CPU* cpu, DecodedOp* op) {
+     START_OP(cpu, op);
 diff --git a/source/io/fs.cpp b/source/io/fs.cpp
 index dd527d1b..55162ee0 100644
 --- a/source/io/fs.cpp
@@ -296,8 +309,110 @@ index 6c444202..84b51ec7 100644
  }
  
  U32 DevURandom::readNative(U8* buffer, U32 len) {
+diff --git a/source/kernel/kinotify.cpp b/source/kernel/kinotify.cpp
+index 58efe8cf..31eb94ab 100644
+--- a/source/kernel/kinotify.cpp
++++ b/source/kernel/kinotify.cpp
+@@ -43,7 +43,11 @@ void registerInotifyObject(const std::shared_ptr<KInotifyObject>& object) {
+ 
+ KInotifyObject::KInotifyObject() : KObject(KTYPE_INOTIFY),
+ lockCond(std::make_shared<BoxedWineCondition>(B("KInotifyObject::lockCond"))),
++#ifdef CHIMERA_CORE
++createdTime(KSystem::getSystemTimeAsMicroSeconds() / 1000000ULL) {
++#else
+ createdTime(time(nullptr)) {
++#endif
+ }
+ 
+ KInotifyObject::~KInotifyObject() {
+diff --git a/source/kernel/kprocess.cpp b/source/kernel/kprocess.cpp
+index 7bf11016..6244972f 100644
+--- a/source/kernel/kprocess.cpp
++++ b/source/kernel/kprocess.cpp
+@@ -901,10 +901,22 @@ static void writeStackString(KThread* thread, CPU * cpu, const char* s) {
+ static void pushThreadStack(KThread* thread, CPU* cpu, int argc, U32* a, int envc, U32* e) {
+     KProcessPtr process = cpu->thread->process;
+ 
++#ifdef CHIMERA_CORE
++    static U32 g_chimeraAtRandomState = 0xB0ED9012u;
++    auto nextAtRand = []() -> U32 {
++        g_chimeraAtRandomState = g_chimeraAtRandomState * 1664525u + 1013904223u;
++        return g_chimeraAtRandomState;
++    };
++    cpu->push32(nextAtRand());
++    cpu->push32(nextAtRand());
++    cpu->push32(nextAtRand());
++    cpu->push32(nextAtRand());
++#else
+     cpu->push32(rand());
+     cpu->push32(rand());
+     cpu->push32(rand());
+     cpu->push32(rand());
++#endif
+     U32 randomAddress = ESP;
+     cpu->push32(0);
+     cpu->push32(0);
+@@ -3269,8 +3281,14 @@ U32 KProcess::utimes(BString path, U32 times) {
+         U64 lastModifiedTime =  0;
+         U32 lastModifiedTimeNano = 0;
+         if (!times) {
++#ifdef CHIMERA_CORE
++            U64 nowSec = KSystem::getSystemTimeAsMicroSeconds() / 1000000ULL;
++            lastAccessTime = nowSec;
++            lastModifiedTime = nowSec;
++#else
+             lastAccessTime = time(nullptr);
+             lastModifiedTime = time(nullptr);
++#endif
+         } else {
+             lastAccessTime = memory->readd(times);
+             lastAccessTimeNano = memory->readd(times+4)*1000;
+@@ -3656,13 +3674,21 @@ U32 KProcess::utimesat(FD dirfd, BString path, U32 times, U32 flags, bool time64
+     }
+     if (lastAccessTimeNano != K_UTIME_OMIT) {
+         if (lastAccessTimeNano == K_UTIME_NOW) {
++#ifdef CHIMERA_CORE
++            lastAccessTime = KSystem::getSystemTimeAsMicroSeconds() / 1000000ULL;
++#else
+             lastAccessTime = time(nullptr);
++#endif
+             lastAccessTimeNano = 0;
+         }
+     }
+     if (lastModifiedTimeNano != K_UTIME_OMIT) {
+         if (lastModifiedTimeNano == K_UTIME_NOW) {
++#ifdef CHIMERA_CORE
++            lastModifiedTime = KSystem::getSystemTimeAsMicroSeconds() / 1000000ULL;
++#else
+             lastModifiedTime = (U32)time(nullptr);
++#endif
+             lastModifiedTimeNano = 0;
+         }
+     }
+@@ -3699,13 +3725,21 @@ U32 KProcess::utimesat64(FD dirfd, BString path, U32 times, U32 flags) {
+     }
+     if (lastAccessTimeNano != K_UTIME_OMIT) {
+         if (lastAccessTimeNano == K_UTIME_NOW) {
++#ifdef CHIMERA_CORE
++            lastAccessTime = KSystem::getSystemTimeAsMicroSeconds() / 1000000ULL;
++#else
+             lastAccessTime = time(nullptr);
++#endif
+             lastAccessTimeNano = 0;
+         }
+     }
+     if (lastModifiedTimeNano != K_UTIME_OMIT) {
+         if (lastModifiedTimeNano == K_UTIME_NOW) {
++#ifdef CHIMERA_CORE
++            lastModifiedTime = KSystem::getSystemTimeAsMicroSeconds() / 1000000ULL;
++#else
+             lastModifiedTime = (U32)time(nullptr);
++#endif
+             lastModifiedTimeNano = 0;
+         }
+     }
 diff --git a/source/kernel/kscheduler.cpp b/source/kernel/kscheduler.cpp
-index 931e2f53..62ec97f2 100644
+index 931e2f53..da653421 100644
 --- a/source/kernel/kscheduler.cpp
 +++ b/source/kernel/kscheduler.cpp
 @@ -155,7 +155,9 @@ static U64 schedulerMicroCounter() {
@@ -311,7 +426,7 @@ index 931e2f53..62ec97f2 100644
      return (U64)(emscripten_get_now() * 1000.0);
  #else
      return (U64)std::chrono::duration_cast<std::chrono::microseconds>(
-@@ -378,4 +380,76 @@ void waitForProcessToFinish(const KProcessPtr& process, KThread* thread) {
+@@ -378,4 +380,89 @@ void waitForProcessToFinish(const KProcessPtr& process, KThread* thread) {
          runThreadSlice(thread);
      }
  }
@@ -324,7 +439,9 @@ index 931e2f53..62ec97f2 100644
 +
 +void chimeraStepFrame(U64 frameEndMicros, U32 instructionsPerQuantum, U32 microsPerQuantum) {
 +    runTimers();
-+    U32 maxQuanta = 256;
++    U32 maxQuanta = 16384;
++    U64 instMicrosAcc = 0;
++    U32 zeroDtTurns = 0;
 +    while (chimeraGetVirtualMicros() < frameEndMicros && maxQuanta-- > 0) {
 +        if (scheduledThreads.isEmpty()) {
 +            if (KSystem::getRunningProcessCount() == 0) {
@@ -367,12 +484,23 @@ index 931e2f53..62ec97f2 100644
 +        currentThread->cpu->instructionCount += ran;
 +        rdtsc = currentThread->cpu->instructionCount;
 +        chimeraAddExecutedInstructions(ran);
-+        U64 dt = (ran * microsPerQuantum + instructionsPerQuantum - 1) / instructionsPerQuantum;
-+        if (dt == 0) dt = 1;
-+        U64 now = chimeraGetVirtualMicros();
-+        if (now + dt > frameEndMicros) dt = frameEndMicros - now;
-+        chimeraAdvanceVirtualMicros(dt);
-+        currentThread->userTime += dt;
++        instMicrosAcc += ran * (U64)microsPerQuantum;
++        U64 dt = instMicrosAcc / instructionsPerQuantum;
++        instMicrosAcc %= instructionsPerQuantum;
++        if (dt == 0) {
++            if (++zeroDtTurns >= 64) {
++                dt = 1;
++                zeroDtTurns = 0;
++            }
++        } else {
++            zeroDtTurns = 0;
++        }
++        if (dt > 0) {
++            U64 now = chimeraGetVirtualMicros();
++            if (now + dt > frameEndMicros) dt = frameEndMicros - now;
++            chimeraAdvanceVirtualMicros(dt);
++            currentThread->userTime += dt;
++        }
 +        finishThreadTurn(currentThread);
 +        runTimers();
 +    }
@@ -388,6 +516,33 @@ index 931e2f53..62ec97f2 100644
 +}
 +#endif
  #endif
+diff --git a/source/kernel/syscall.cpp b/source/kernel/syscall.cpp
+index 62000795..a87f0ab7 100644
+--- a/source/kernel/syscall.cpp
++++ b/source/kernel/syscall.cpp
+@@ -2117,14 +2117,22 @@ static U32 syscall_renameat(CPU* cpu, U32 eipCount) {
+ }
+ 
+ static U32 syscall_getrandom(CPU* cpu, U32 eipCount) {
++#ifdef CHIMERA_CORE
++    static std::mt19937 gen{ 0xB0ED5678u };
++#else
+     static std::mt19937 gen{ std::random_device{}() };
+     static std::uniform_int_distribution<size_t> dist{ 0, 255 };
++#endif
+ 
+     SYS_LOG1(SYSCALL_SYSTEM, cpu, "getrandom buf=%X buflen=%d flags=%X", ARG1, ARG2, ARG3);
+     U32 buf = ARG1;
+     U32 count = ARG2;
+     for (U32 i=0;i<count;i++) {
++#ifdef CHIMERA_CORE
++        cpu->memory->writeb(buf+i, (U8)(gen() & 0xFFu));
++#else
+         cpu->memory->writeb(buf+i, (U8)dist(gen));
++#endif
+     }
+     SYS_LOG(SYSCALL_SYSTEM, cpu, " result=%d\n", count);
+     return count;
 diff --git a/source/opengl/osmesa/osmesa.cpp b/source/opengl/osmesa/osmesa.cpp
 index 060eb078..83d9fede 100644
 --- a/source/opengl/osmesa/osmesa.cpp
