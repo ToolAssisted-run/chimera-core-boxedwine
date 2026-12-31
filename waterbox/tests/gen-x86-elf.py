@@ -870,6 +870,135 @@ def build_x11_input_probe() -> bytes:
     return pack_elf32(a.finalize(), bytes(data), data_off, 0x0900)
 
 
+def build_gl_draw_probe() -> bytes:
+    """Synthetic 32-bit x86 ELF that creates a mapped X11 child window via
+    int 0x9b, creates a double-buffered RGBA GLX context via int 0x99, checks
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING) == 0, clears the screen to bright
+    green (0.2, 0.8, 0.4, 1.0), and swaps buffers every frame."""
+    X11_OPEN_DISPLAY = 0
+    X11_CREATE_WINDOW = 7
+    X11_MAP_WINDOW = 22
+    GL_CLEAR_COLOR = 1
+    GL_CLEAR = 2
+    GL_GET_INTEGERV = 32
+    GL_X_CREATE_CONTEXT = 338
+    GL_X_MAKE_CURRENT = 339
+    GL_X_CHOOSE_VISUAL = 2897
+    GL_X_SWAP_BUFFERS = 2920
+    GL_COLOR_BUFFER_BIT = 0x4000
+    GL_FRAMEBUFFER_BINDING = 0x8CA6
+
+    data_off = 0x0400
+    data_va = VADDR + data_off
+    data = bytearray(0x0400)
+    s_out = data_va
+    out_name = b"/tmp/gldraw.bin\x00"
+    data[0:len(out_name)] = out_name
+    v_dpy = data_va + 0x040
+    v_root = data_va + 0x044
+    v_win = data_va + 0x048
+    v_vis = data_va + 0x04C
+    v_ctx = data_va + 0x050
+    v_attrs = data_va + 0x060  # [GLX_RGBA=4, GLX_DOUBLEBUFFER=5, 0]
+    struct.pack_into("<III", data, 0x060, 4, 5, 0)
+    v_res = data_va + 0x080    # [0]=magic "GLOK", [4]=fbo_binding (init 0xdeadbeef), [8]=ctx
+    struct.pack_into("<III", data, 0x080, 0x4B4F4C47, 0xDEADBEEF, 0)
+    v_ts = data_va + 0x090
+    struct.pack_into("<II", data, 0x090, 0, 16_000_000)
+
+    def f32(val: float) -> int:
+        return struct.unpack("<I", struct.pack("<f", val))[0]
+
+    a = Asm32(VADDR + 0x80)
+
+    def push_imm(val: int) -> None:
+        a.emit(b"\x68" + struct.pack("<I", val & 0xFFFFFFFF))
+
+    def push_mem(addr: int) -> None:
+        a.emit(b"\xFF\x35" + struct.pack("<I", addr & 0xFFFFFFFF))
+
+    def x11_call(idx: int, n_args: int) -> None:
+        push_imm(idx)
+        a.emit(b"\xCD\x9B")
+        a.emit(b"\x83\xC4" + bytes([(n_args + 1) * 4]))
+
+    def gl_call(op: int, n_args: int) -> None:
+        a.emit(b"\x6A\x00")  # dummy slot so ARG1 is at ESP+4
+        a.emit(b"\xCD\x99" + struct.pack("<I", op))
+        a.emit(b"\x83\xC4" + bytes([(n_args + 1) * 4]))
+
+    # dpy = XOpenDisplay(NULL)
+    push_imm(0)
+    x11_call(X11_OPEN_DISPLAY, 1)
+    a.mov_m32_r32(v_dpy, 0)
+
+    # root = dpy->screens->root
+    a.emit(b"\x8B\x80" + struct.pack("<I", 0x8C))
+    a.emit(b"\x8B\x40\x08")
+    a.mov_m32_r32(v_root, 0)
+
+    # win = XCreateWindow(dpy, root, 0, 0, 320, 240, 0, 32, InputOutput=1, CopyFromParent=0, 0, 0)
+    push_imm(0); push_imm(0); push_imm(0); push_imm(1); push_imm(32); push_imm(0)
+    push_imm(240); push_imm(320); push_imm(0); push_imm(0)
+    push_mem(v_root); push_mem(v_dpy)
+    x11_call(X11_CREATE_WINDOW, 12)
+    a.mov_m32_r32(v_win, 0)
+
+    # XMapWindow(dpy, win)
+    push_mem(v_win); push_mem(v_dpy)
+    x11_call(X11_MAP_WINDOW, 2)
+
+    # vis = glXChooseVisual(dpy, 0, v_attrs)
+    push_imm(v_attrs); push_imm(0); push_mem(v_dpy)
+    gl_call(GL_X_CHOOSE_VISUAL, 3)
+    a.mov_m32_r32(v_vis, 0)
+
+    # ctx = glXCreateContext(dpy, vis, NULL, True)
+    push_imm(1); push_imm(0); push_mem(v_vis); push_mem(v_dpy)
+    gl_call(GL_X_CREATE_CONTEXT, 4)
+    a.mov_m32_r32(v_ctx, 0)
+    a.mov_m32_r32(v_res + 8, 0)
+
+    # glXMakeCurrent(dpy, win, ctx)
+    push_mem(v_ctx); push_mem(v_win); push_mem(v_dpy)
+    gl_call(GL_X_MAKE_CURRENT, 3)
+
+    # glGetIntegerv(GL_FRAMEBUFFER_BINDING, v_res + 4) -> must return 0!
+    push_imm(v_res + 4); push_imm(GL_FRAMEBUFFER_BINDING)
+    gl_call(GL_GET_INTEGERV, 2)
+
+    # Write 12 bytes to /tmp/gldraw.bin
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, s_out)
+    a.mov_r32_imm32(1, 0x241)
+    a.mov_r32_imm32(2, 0o644)
+    a.int80()
+    a.emit(b"\x89\xC3")
+    a.mov_r32_imm32(0, 4)
+    a.mov_r32_imm32(1, v_res)
+    a.mov_r32_imm32(2, 12)
+    a.int80()
+    a.mov_r32_imm32(0, 6)
+    a.int80()
+
+    # Draw loop: clear to (0.2, 0.8, 0.4, 1.0) -> RGB=(51, 204, 102) and swap
+    a.label("draw_loop")
+    push_imm(f32(1.0)); push_imm(f32(0.4)); push_imm(f32(0.8)); push_imm(f32(0.2))
+    gl_call(GL_CLEAR_COLOR, 4)
+    push_imm(GL_COLOR_BUFFER_BIT)
+    gl_call(GL_CLEAR, 1)
+    push_mem(v_win); push_mem(v_dpy)
+    gl_call(GL_X_SWAP_BUFFERS, 2)
+
+    # nanosleep(16 ms)
+    a.mov_r32_imm32(0, 162)
+    a.mov_r32_imm32(3, v_ts)
+    a.mov_r32_imm32(1, 0)
+    a.int80()
+    a.jmp("draw_loop")
+    return pack_elf32(a.finalize(), bytes(data), data_off, 0x0800)
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--wine-probe":
         out_path = sys.argv[2]
@@ -877,6 +1006,9 @@ if __name__ == "__main__":
     elif len(sys.argv) == 3 and sys.argv[1] == "--gl-probe":
         out_path = sys.argv[2]
         blob = build_gl_probe()
+    elif len(sys.argv) == 3 and sys.argv[1] == "--gl-draw-probe":
+        out_path = sys.argv[2]
+        blob = build_gl_draw_probe()
     elif len(sys.argv) == 3 and sys.argv[1] == "--cpu-burn":
         out_path = sys.argv[2]
         blob = build_cpu_burn()
@@ -890,6 +1022,6 @@ if __name__ == "__main__":
         out_path = sys.argv[1]
         blob = build_elf()
     else:
-        sys.exit("usage: gen-x86-elf.py [--wine-probe|--gl-probe|--cpu-burn|--unlink-probe|--x11-input-probe] <out.elf>")
+        sys.exit("usage: gen-x86-elf.py [--wine-probe|--gl-probe|--gl-draw-probe|--cpu-burn|--unlink-probe|--x11-input-probe] <out.elf>")
     with open(out_path, "wb") as f:
         f.write(blob)

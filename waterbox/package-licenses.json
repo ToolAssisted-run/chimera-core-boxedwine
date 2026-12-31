@@ -2,7 +2,7 @@
   "package": "boxedwine",
   "effectiveTerms": "GPL-2.0-or-later, with MIT, BSD-3-Clause, and Zlib components",
   "commercialUse": "allowed under the GPL",
-  "note": "The core is BoxedWine (GPL-2.0-or-later) built in single-threaded x86 interpreter mode with this repository's patches and Chimera integration (GPL-2.0-or-later), bundled zlib/minizip (Zlib), Berkeley SoftFloat (BSD-3-Clause), libudfread (LGPL-2.1-or-later), and static Mesa 24.0.9 softpipe/OSMesa (MIT). No TinyCore Linux image, Wine binaries, or Windows software are included.",
+  "note": "The core is BoxedWine (GPL-2.0-or-later) built in single-threaded x86 mode with optional x86-64 JIT (AsmJit, Zlib) and compatibility-profile OpenGL bridge support, this repository's patches and Chimera integration (GPL-2.0-or-later), bundled zlib/minizip (Zlib), Berkeley SoftFloat (BSD-3-Clause), libudfread (LGPL-2.1-or-later), and static Mesa 24.0.9 softpipe/OSMesa (MIT). No TinyCore Linux image, Wine binaries, or Windows software are included.",
   "components": [
     {
       "name": "chimera-core-boxedwine (integration and patches)",
@@ -38,6 +38,12 @@
       "license": "Zlib",
       "url": "https://zlib.net/",
       "file": "extern/boxedwine/lib/zlib/README"
+    },
+    {
+      "name": "AsmJit (vendored in BoxedWine)",
+      "license": "Zlib",
+      "url": "https://asmjit.com/",
+      "file": "extern/boxedwine/lib/asmjit/LICENSE.md"
     }
   ]
 }

@@ -9,6 +9,10 @@
 #ifndef APIENTRYP
 #define APIENTRYP APIENTRY *
 #endif
+#if defined(BOXEDWINE_OPENGL_CHIMERA) && !defined(CHIMERA_STATIC_OSMESA)
+#include <glad/gl.h>
+#else
 #include <GL/gl.h>
 #include <GL/glext.h>
+#endif
 #endif

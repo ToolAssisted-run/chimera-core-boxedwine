@@ -26,6 +26,7 @@ inc_dirs = include_directories(
   bw / 'lib/simde',
   bw / 'lib/softfloat/source/include',
   bw / 'lib/softfloat/source/8086-SSE',
+  bw / 'lib/asmjit',
 )
 
 common_defs = [
@@ -33,6 +34,12 @@ common_defs = [
   '-DBOXEDWINE_DISABLE_UI=1',
   '-DBOXEDWINE_ZLIB=1',
   '-DBOXEDWINE_64=1',
+  '-DBOXEDWINE_JIT=1',
+  '-DBOXEDWINE_JIT_X64=1',
+  '-DASMJIT_STATIC=1',
+  '-DASMJIT_NO_AARCH64=1',
+  '-DASMJIT_NO_JIT=1',
+  '-DASMJIT_NO_SHM_OPEN=1',
   '-DSOFTFLOAT_FAST_INT64',
   '-DSOFTFLOAT_FAST_DIV32TO16',
   '-DSOFTFLOAT_FAST_DIV64TO32',
@@ -78,6 +85,7 @@ root = sys.argv[1]
 dirs = [
   "source/emulation/cpu/common",
   "source/emulation/cpu/normal",
+  "source/emulation/cpu/jit",
   "source/emulation/softmmu",
   "source/io",
   "source/kernel",
@@ -87,6 +95,9 @@ dirs = [
   "source/kernel/sys",
   "source/util",
   "source/x11",
+  "lib/asmjit/asmjit/core",
+  "lib/asmjit/asmjit/support",
+  "lib/asmjit/asmjit/x86",
 ]
 exclude = {
   "devfb.cpp",
@@ -97,10 +108,14 @@ exclude = {
   "pixelMatch.cpp",
   "player.cpp",
   "recorder.cpp",
+  "jitallocator.cpp",
+  "jitruntime.cpp",
+  "virtmem.cpp",
 }
 out = [
   os.path.join(root, "source/sdl/startupArgs.cpp"),
   os.path.join(root, "source/emulation/cpu/decoder.cpp"),
+  os.path.join(root, "source/emulation/cpu/x32/jitX86CodeGen.cpp"),
 ]
 for d in dirs:
   for f in sorted(glob.glob(os.path.join(root, d, "*.cpp"))):
@@ -112,9 +127,52 @@ print(chr(10).join(out))
 extra_link_args = []
 extra_objs = []
 mesa_inc = []
+extra_core_srcs = []
+has_gl_common = false
+has_gl_bridge = false
 
 if is_guest and mesa_dir != ''
   cpp_flags += ['-DBOXEDWINE_OPENGL_OSMESA=1', '-DCHIMERA_STATIC_OSMESA=1', '-DGLH=<SDL3/SDL_opengl.h>', '-I' + (mesa_dir / 'include')]
+  has_gl_common = true
+  bw_cpp_list += [
+    meson.project_source_root() / bw / 'source/opengl/osmesa/osmesa.cpp',
+  ]
+endif
+
+if is_guest and mb_dir != ''
+  glad_hdr = mb_dir / '../../extern/glad/include/glad/gl.h'
+  glad_src = mb_dir / '../../extern/glad/src/gl.c'
+  if fs.exists(glad_hdr) and fs.exists(glad_src)
+    has_gl_bridge = true
+    if not has_gl_common
+      cpp_flags += ['-DGLH=<SDL3/SDL_opengl.h>']
+      has_gl_common = true
+    endif
+    c_flags += ['-I' + (mb_dir / '../../extern/glad/include')]
+    cpp_flags += [
+      '-DBOXEDWINE_OPENGL_CHIMERA=1',
+      '-I' + (mb_dir / 'source/gl'),
+      '-I' + (mb_dir / '../../extern/glad/include'),
+    ]
+    gl_bridge_gen = custom_target('gl-bridge-gen',
+      output: ['gl-bridge-ops.h', 'gl-bridge-guest.cpp'],
+      command: [
+        'python3',
+        mb_dir / 'source/gl/gen-gl-bridge.py',
+        glad_hdr,
+        mb_dir / 'source/gl/gl-entry-points.txt',
+        '@OUTDIR@',
+      ],
+    )
+    glad_c_copy = custom_target('glad-gl-c',
+      output: ['glad-gl.c'],
+      command: ['cp', glad_src, '@OUTPUT@'],
+    )
+    extra_core_srcs += [files('waterbox/chimera-gl-bridge.cpp'), gl_bridge_gen, glad_c_copy]
+  endif
+endif
+
+if has_gl_common
   bw_cpp_list += [
     meson.project_source_root() / bw / 'source/opengl/glcommon.cpp',
     meson.project_source_root() / bw / 'source/opengl/gles.cpp',
@@ -125,7 +183,6 @@ if is_guest and mesa_dir != ''
     meson.project_source_root() / bw / 'source/opengl/glMarshal.cpp',
     meson.project_source_root() / bw / 'source/opengl/glMarshalSize.cpp',
     meson.project_source_root() / bw / 'source/opengl/glMarshalVertex.cpp',
-    meson.project_source_root() / bw / 'source/opengl/osmesa/osmesa.cpp',
   ]
 endif
 
@@ -134,6 +191,7 @@ core_lib = static_library('boxedwine-core',
   files(soft_list),
   files(bw_cpp_list),
   files('waterbox/chimera-platform.cpp', 'waterbox/cinterface.cpp'),
+  extra_core_srcs,
   include_directories: inc_dirs,
   c_args: c_flags,
   cpp_args: cpp_flags,
@@ -145,7 +203,7 @@ if is_guest
   guest_cpp_flags = cpp_flags + ['-I' + (mb_dir / 'source/guest/include'), '-I' + (mb_dir / 'extern/emulibc')]
 
   exports = [
-    'Init', 'GetLoadError', 'SetButton', 'SetAxis', 'SetRenderingEnabled',
+    'Init', 'GetLoadError', 'SetButton', 'SetAxis', 'SetRenderingEnabled', 'SetGpuBridge',
     'FrameAdvance', 'IsRunning', 'InputWasRead', 'GetFrameCount',
     'GetExecutedTicks', 'GetMachineTimeNs',
     'GetVideoBgra', 'GetVideoWidth', 'GetVideoHeight', 'GetVsyncNumerator', 'GetVsyncDenominator',

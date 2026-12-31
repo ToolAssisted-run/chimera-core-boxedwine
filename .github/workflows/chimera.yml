@@ -1,13 +1,16 @@
 name: chimera waterbox core
 
-# Builds boxedwine.chimeraCore (32-bit x86 Linux / Wine emulator in single-
-# threaded deterministic interpreter mode) and tests it against a synthetic
-# 32-bit x86 static Linux ELF binary (waterbox/tests/gen-x86-elf.py).
+# Builds boxedwine.chimeraCore (32-bit x86 Linux / Wine emulator with
+# deterministic interpreter, optional x86-64 JIT, static Mesa OSMesa, and
+# Chimera compatibility-profile OpenGL GPU bridge) and tests it against
+# synthetic 32-bit x86 static Linux ELF binaries (waterbox/tests/gen-x86-elf.py).
 #
 # What this workflow proves on a public runner:
-#   - native == sandbox equivalence on a 32-bit x86 Linux ELF
+#   - native == sandbox equivalence in both interpreter and x86-64 JIT modes
 #   - deterministic virtual clock (gettimeofday) and deterministic /dev/urandom
-#   - dynamic /dev/fb0 framebuffer output
+#   - dynamic /dev/fb0 framebuffer output and OSMesa OpenGL framebuffer rendering
+#   - OpenGL hardware GPU bridge rendering (via Mesa llvmpipe EGL on CI) and
+#     automatic OSMesa fallback when CHIMERA_NO_GPU=1
 #   - per-frame rerecord and cross-process savestate round-trips
 #   - turbo state invariance (--check-turbo-states)
 #   - in-memory overlay.zip save-data import and export
@@ -55,7 +58,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             meson ninja-build build-essential cmake pkg-config python3 \
             python3-mako python3-packaging \
-            libgl1-mesa-dev libx11-dev libxext-dev libasound2-dev
+            libgl1-mesa-dev libegl1 libgl1-mesa-dri libx11-dev libxext-dev libasound2-dev
 
       - name: Cache Qt
         uses: actions/cache@v4

@@ -45,6 +45,10 @@ void chimeraInputPushMouseMove(int x, int y);
 void chimeraInputPushMouseButton(uint32_t button, bool down, int x, int y);
 bool chimeraInputWasPolled();
 
+// Optional x86-64 JIT execution toggle (false = interpreter, true = JIT)
+extern bool g_chimeraUseJit;
+void chimeraSetUseJit(bool useJit);
+
 // Defined in patched source/kernel/kscheduler.cpp
 void chimeraStepFrame(unsigned long long frameEndMicros, unsigned int instructionsPerQuantum, unsigned int microsPerQuantum);
 

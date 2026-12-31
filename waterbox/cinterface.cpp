@@ -4,6 +4,9 @@
 
 #include "boxedwine.h"
 #include "chimera-platform.h"
+#ifdef BOXEDWINE_OPENGL_CHIMERA
+#include "chimera-gl-bridge.h"
+#endif
 #include "knativesystem.h"
 #include "../extern/boxedwine/source/io/fszip.h"
 #include "../extern/boxedwine/source/sdl/startupArgs.h"
@@ -436,6 +439,14 @@ static void refreshStateDomain() {
 
 extern "C" {
 
+void SetGpuBridge(uint64_t fn) {
+#ifdef BOXEDWINE_OPENGL_CHIMERA
+	chimeraBridgeGlInstall(fn);
+#else
+	(void)fn;
+#endif
+}
+
 int Init() {
 	g_loadError[0] = '\0';
 	g_running = false;
@@ -459,6 +470,7 @@ int Init() {
 	std::string resolution = "640x480";
 	std::string bppStr = "32";
 	std::string renderer = "osmesa";
+	std::string cpuMode = "interpreter";
 	std::string winVer = "win98";
 	std::string program;
 	std::string arguments;
@@ -469,6 +481,7 @@ int Init() {
 	jsonGetString(settingsJson, "resolution", resolution);
 	jsonGetString(settingsJson, "bpp", bppStr);
 	jsonGetString(settingsJson, "renderer", renderer);
+	jsonGetString(settingsJson, "cpu", cpuMode);
 	jsonGetString(settingsJson, "windows_version", winVer);
 	jsonGetString(settingsJson, "program", program);
 	jsonGetString(settingsJson, "arguments", arguments);
@@ -476,6 +489,7 @@ int Init() {
 	jsonGetString(settingsJson, "cpu_mhz", cpuMhzStr);
 	jsonGetString(settingsJson, "rtc_start", rtcStr);
 
+	chimeraSetUseJit(cpuMode == "jit");
 	g_winVer = winVer;
 	g_userDllOverrides = dllOverrides;
 	g_cpuMhz = (uint32_t)std::clamp((int)strtol(cpuMhzStr.c_str(), nullptr, 10), 10, 2000);
@@ -566,7 +580,28 @@ int Init() {
 	argvStr.push_back("-nosound"); // audio is still mixed deterministically via KDspAudio
 	argvStr.push_back("-env");
 	argvStr.push_back("WINEDEBUG=fixme-all");
-	if (renderer == "osmesa") {
+	if (renderer == "opengl-hw") {
+#ifdef BOXEDWINE_OPENGL_CHIMERA
+		if (chimeraBridgeGlIsReady()) {
+			argvStr.push_back("-opengl");
+			argvStr.push_back("chimera");
+			g_d3dRenderer = "gl";
+		} else {
+#ifdef BOXEDWINE_OPENGL_OSMESA
+			fprintf(stderr, "boxedwine: OpenGL hardware bridge unavailable; falling back to software OpenGL (OSMesa)\n");
+			argvStr.push_back("-opengl");
+			argvStr.push_back("osmesa");
+			g_d3dRenderer = "gl";
+#else
+			fprintf(stderr, "boxedwine: OpenGL hardware bridge unavailable; falling back to GDI\n");
+			g_d3dRenderer = "gdi";
+#endif
+		}
+#else
+		fprintf(stderr, "boxedwine: OpenGL hardware bridge is not built into this binary; using GDI\n");
+		g_d3dRenderer = "gdi";
+#endif
+	} else if (renderer == "osmesa") {
 #ifdef BOXEDWINE_OPENGL_OSMESA
 		argvStr.push_back("-opengl");
 		argvStr.push_back("osmesa");

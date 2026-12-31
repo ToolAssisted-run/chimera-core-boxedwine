@@ -473,6 +473,82 @@ else
 	report "input:x11-mouse-kbd" FAIL "eq=$([ "$n_in" = "$w_in" ] && echo yes || echo no) check=[$in_check]"
 fi
 
+# 15. Optional x86-64 JIT CPU mode: verify native == sandbox == rerecord == cross-process
+#     session resume == turbo invariance on test.elf (matching interpreter output), and verify
+#     burn.elf runs 70 frames (> 1000 ms virtual time, exercising BNativeHeap delayedFree)
+#     with JIT block chaining active.
+d_jit="$work/jit_test"
+mkdir -p "$d_jit" "$work/exp_jit_n" "$work/exp_jit_w"
+cp "$work/test.elf" "$d_jit/test.elf"
+printf '{"game":["test.elf"]}' > "$d_jit/slots"
+printf '{"resolution":"320x240","renderer":"gdi","cpu":"jit","rtc_start":946684800}' > "$d_jit/settings"
+n_jit="$(run_nat "$d_jit" --frames 20 --export-save "$work/exp_jit_n")"
+w_jit="$(run_wbx "$d_jit" --frames 20 --export-save "$work/exp_jit_w")"
+w_jit_rr="$(run_wbx "$d_jit" --frames 20 --rerecord)"
+w_jit_tb="$(run_wbx "$d_jit" --frames 20 --turbo-every 3)"
+"$wbx" "$core" "$d_jit" --frames 10 --save-state 10 "$work/jit_mid.state" >/dev/null
+w_jit_ss="$(run_wbx "$d_jit" --frames 20 --load-state "$work/jit_mid.state")"
+js1="$(printf '%s' "$w_jit" | sed 's/.*ticks=/ticks=/; s/ polled=[0-9]*//; s/ video=.*domains=/ domains=/')"
+js2="$(printf '%s' "$w_jit_ss" | sed 's/.*ticks=/ticks=/; s/ polled=[0-9]*//; s/ video=.*domains=/ domains=/')"
+
+d_jburn="$work/jit_burn"
+mkdir -p "$d_jburn"
+cp "$work/burn.elf" "$d_jburn/burn.elf"
+printf '{"game":["burn.elf"]}' > "$d_jburn/slots"
+printf '{"resolution":"320x240","renderer":"gdi","cpu":"interpreter","cpu_mhz":200}' > "$d_jburn/settings"
+w_jb_int="$(run_wbx "$d_jburn" --frames 10)"
+jb_int_ticks="$(printf '%s' "$w_jb_int" | sed -n 's/.*ticks=\([0-9]*\).*/\1/p')"
+printf '{"resolution":"320x240","renderer":"gdi","cpu":"jit","cpu_mhz":200}' > "$d_jburn/settings"
+w_jb10="$(run_wbx "$d_jburn" --frames 10)"
+jb10_ticks="$(printf '%s' "$w_jb10" | sed -n 's/.*ticks=\([0-9]*\).*/\1/p')"
+n_jb="$(run_nat "$d_jburn" --frames 70)"
+w_jb="$(run_wbx "$d_jburn" --frames 70)"
+w_jb_rr="$(run_wbx "$d_jburn" --frames 70 --rerecord)"
+jb_ticks="$(printf '%s' "$w_jb" | sed -n 's/.*ticks=\([0-9]*\).*/\1/p')"
+if [ -n "$w_jit" ] && [ "$n_jit" = "$w_jit" ] && [ "$w_jit_rr" = "$w_jit" ] && [ "$w_jit_tb" = "$w_jit" ] && \
+   [ "$js1" = "$js2" ] && cmp -s "$work/exp_w/overlay.zip" "$work/exp_jit_w/overlay.zip" && \
+   [ -n "$w_jb" ] && [ "$n_jb" = "$w_jb" ] && [ "$w_jb_rr" = "$w_jb" ] && \
+   [ "${jb_ticks:-0}" -ge 200000000 ] && [ "$jb10_ticks" != "$jb_int_ticks" ]; then
+	report "cpu:jit-equivalence" PASS "x86-64 JIT matches native == sandbox == rerecord == session == turbo and crosses 1000 ms ($jb_ticks inst, 10f jit=$jb10_ticks vs interp=$jb_int_ticks)"
+else
+	report "cpu:jit-equivalence" FAIL "test_eq=$([ "$n_jit" = "$w_jit" ] && echo yes || echo no) burn_eq=$([ "$n_jb" = "$w_jb" ] && echo yes || echo no) ticks=${jb_ticks:-0} 10f_jit=${jb10_ticks:-0} 10f_int=${jb_int_ticks:-0}"
+fi
+
+# 16. OSMesa real framebuffer drawing + GL_FRAMEBUFFER_BINDING == 0 check
+python3 "$gen" --gl-draw-probe "$work/gldraw.elf"
+d_gld="$work/gl_draw"
+mkdir -p "$d_gld" "$work/exp_gld"
+cp "$work/gldraw.elf" "$d_gld/gldraw.elf"
+printf '{"game":["gldraw.elf"]}' > "$d_gld/slots"
+printf '{"resolution":"320x240","renderer":"osmesa"}' > "$d_gld/settings"
+w_gld1="$(run_wbx "$d_gld" --frames 8 --export-save "$work/exp_gld" --dump-bgra "$work/gld.bgra")"
+w_gld2="$(run_wbx "$d_gld" --frames 8 --rerecord)"
+gld_check="$(python3 - "$work/gld.bgra" "$work/exp_gld/overlay.zip" <<'PY'
+import struct, sys, zipfile
+raw = open(sys.argv[1], "rb").read()
+z = zipfile.ZipFile(sys.argv[2])
+rec = z.read("tmp/gldraw.bin")
+magic, fbo, ctx = struct.unpack_from("<III", rec, 0)
+# Expect bright green clear (0.2, 0.8, 0.4) -> B~102, G~204, R~51
+green_px = 0
+for off in range(0, len(raw), 4):
+    b, g, r, a = raw[off:off+4]
+    if 40 <= r <= 65 and 190 <= g <= 220 and 90 <= b <= 115:
+        green_px += 1
+errs = []
+if magic != 0x4B4F4C47: errs.append(f"bad magic {magic:#x}")
+if ctx == 0: errs.append("ctx=0")
+if fbo != 0: errs.append(f"fbo={fbo} != 0")
+if green_px < 320 * 240 // 2: errs.append(f"green_px={green_px} too low")
+print("OK" if not errs else "; ".join(errs))
+PY
+)"
+if [ -n "$w_gld1" ] && [ "$w_gld1" = "$w_gld2" ] && [ "$gld_check" = "OK" ]; then
+	report "gl:osmesa-draw" PASS "OSMesa cleared 320x240 window to bright green (RGB ~51,204,102), fbo=0, rerecord identical"
+else
+	report "gl:osmesa-draw" FAIL "rr=$([ "$w_gld1" = "$w_gld2" ] && echo yes || echo no) check=[$gld_check]"
+fi
+
 echo
 echo "$ok ok, $failed failed, $skipped skipped"
 [ "$failed" -eq 0 ]

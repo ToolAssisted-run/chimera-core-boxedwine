@@ -34,6 +34,9 @@ extern "C" {
 #ifdef BOXEDWINE_OPENGL_OSMESA
 #include "../extern/boxedwine/source/opengl/osmesa/osmesa.h"
 #endif
+#ifdef BOXEDWINE_OPENGL_CHIMERA
+#include "chimera-gl-bridge.h"
+#endif
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -43,6 +46,7 @@ extern "C" {
 #include <cstring>
 #include <fcntl.h>
 #include <map>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utime.h>
@@ -52,6 +56,9 @@ extern "C" {
 static unsigned long long g_rtcBaseUnix = 946684800ULL; // 2000-01-01 00:00:00 UTC
 static unsigned long long g_virtualMicros = 0;
 static unsigned long long g_executedInstructions = 0;
+bool g_chimeraUseJit = false;
+
+void chimeraSetUseJit(bool useJit) { g_chimeraUseJit = useJit; }
 
 void chimeraClockReset(unsigned long long rtcStartUnixSeconds) {
 	g_rtcBaseUnix = rtcStartUnixSeconds;
@@ -662,14 +669,21 @@ U32 Platform::getPageAllocationGranularity() { return 1; }
 U32 Platform::getPagePermissionGranularity() { return 1; }
 U32 Platform::allocateNativeMemory(U64) { return 0; }
 U32 Platform::updateNativePermission(U64, U32, U32) { return 0; }
-void Platform::releaseNativeMemory(void*, U64) {}
-U8* Platform::alloc64kBlock(U32 count, bool) {
+void Platform::releaseNativeMemory(void* address, U64 len) {
+	if (address && len) {
+		munmap(address, (size_t)len);
+	}
+}
+U8* Platform::alloc64kBlock(U32 count, bool executable) {
 	size_t bytes = (size_t)count * 65536ULL;
-	void* p = calloc(1, bytes);
-	return (U8*)p;
+	if (!bytes) return nullptr;
+	int prot = PROT_READ | PROT_WRITE | (executable ? PROT_EXEC : 0);
+	void* p = mmap(nullptr, bytes, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	return (p == MAP_FAILED) ? nullptr : (U8*)p;
 }
 U8* Platform::reserveNativeMemory64k(U32 count) { return alloc64kBlock(count, false); }
 void Platform::commitNativeMemoryPage(void*) {}
+bool platformHasBMI2() { return false; }
 int Platform::getL1CacheSize() { return 32768; }
 BString Platform::procStat() {
 	return B("cpu  100 0 50 1000 0 0 0 0 0 0\ncpu0 100 0 50 1000 0 0 0 0 0 0\n");
@@ -973,13 +987,18 @@ KNativeScreenPtr KNativeSystem::getScreen() {
 	return g_screen;
 }
 KOpenGLPtr KNativeSystem::getOpenGL(bool existingOnly) {
-#ifdef BOXEDWINE_OPENGL_OSMESA
-	if (!g_opengl && !existingOnly && KSystem::openglLib == "osmesa") {
-		g_opengl = OsMesaGL::create();
-	}
-#else
-	(void)existingOnly;
+	if (!g_opengl && !existingOnly) {
+#ifdef BOXEDWINE_OPENGL_CHIMERA
+		if (KSystem::openglLib == "chimera") {
+			g_opengl = chimeraBridgeGlCreate();
+		}
 #endif
+#ifdef BOXEDWINE_OPENGL_OSMESA
+		if (!g_opengl && KSystem::openglLib == "osmesa") {
+			g_opengl = OsMesaGL::create();
+		}
+#endif
+	}
 	return g_opengl;
 }
 KVulkanPtr KNativeSystem::getVulkan() { return nullptr; }
@@ -1151,7 +1170,7 @@ FsOpenNode* openProcNetDev(const std::shared_ptr<FsNode>& node, U32 flags, U32) 
 		  " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"));
 }
 
-#ifndef BOXEDWINE_OPENGL_OSMESA
+#if !defined(BOXEDWINE_OPENGL_OSMESA) && !defined(BOXEDWINE_OPENGL_CHIMERA)
 void callOpenGL(CPU*, U32) {}
 #endif
 int getPixelFormats(PixelFormat*, int) { return 0; }

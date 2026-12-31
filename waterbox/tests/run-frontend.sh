@@ -75,6 +75,77 @@ else
 	report "settings:clock" FAIL "changing rtc_start did not change System State"
 fi
 
+# Optional x86-64 JIT CPU mode through chimera-run (crosses 1000 ms at frame 60)
+proj_jit="$work/jit.chimeraProject"
+"$crun" --new-project "$proj_jit" "$pkg" "$work/test.elf" "$work/empty.txt" \
+	--settings '{"resolution":"320x240","cpu":"jit","rtc_start":946684800}' >/dev/null 2>&1
+if "$crun" --project "$proj_jit" "$pkg" --files "$work" \
+	--frames 70 --record "$work/rec_jit.txt" --dump "System State=$work/st_jit.bin" >/dev/null 2>&1 && \
+   [ -s "$work/st_jit.bin" ]; then
+	proj_jit_tb="$work/jit_tb.chimeraProject"
+	"$crun" --new-project "$proj_jit_tb" "$pkg" "$work/test.elf" "$work/rec_jit.txt" \
+		--settings '{"resolution":"320x240","cpu":"jit","rtc_start":946684800}' >/dev/null 2>&1
+	if "$crun" --project "$proj_jit_tb" "$pkg" --files "$work" \
+		--check-turbo-states 30,70 >"$work/jit_tb.log" 2>&1; then
+		report "settings:cpu-jit" PASS "70 frames under cpu=jit ran cleanly and passed turbo state invariance"
+	else
+		report "settings:cpu-jit" FAIL "turbo check failed under cpu=jit: $(tail -n 3 "$work/jit_tb.log" | tr '\n' ' ')"
+	fi
+else
+	report "settings:cpu-jit" FAIL "chimera-run failed under cpu=jit"
+fi
+
+# OpenGL hardware GPU bridge (opengl-hw) + CHIMERA_NO_GPU=1 OSMesa fallback
+python3 "$gen" --gl-draw-probe "$work/gldraw.elf"
+proj_hw="$work/glhw.chimeraProject"
+"$crun" --new-project "$proj_hw" "$pkg" "$work/gldraw.elf" "$work/empty.txt" \
+	--settings '{"resolution":"320x240","renderer":"opengl-hw"}' >/dev/null 2>&1
+
+check_green_tga() {
+	python3 - "$1" <<'PY'
+import os, struct, sys
+p = sys.argv[1]
+if not os.path.exists(p):
+    print("MISSING")
+    sys.exit(0)
+b = open(p, "rb").read()
+if len(b) < 18:
+    print("SHORT")
+    sys.exit(0)
+w, h, bpp = struct.unpack_from("<HHB", b, 12)
+pix = b[18:]
+green = 0
+for off in range(0, min(len(pix), w * h * 4), 4):
+    bl, g, r, a = pix[off:off+4]
+    if 40 <= r <= 65 and 190 <= g <= 220 and 90 <= bl <= 115:
+        green += 1
+print(f"OK {w}x{h} green={green}" if green >= (w * h) // 2 else f"BAD {w}x{h} green={green}")
+PY
+}
+
+"$crun" --gpu --project "$proj_hw" "$pkg" --files "$work" \
+	--frames 10 --record "$work/rec_hw.txt" --screenshot "8=$work/hw.tga" \
+	>"$work/hw.out" 2>"$work/hw.err" || true
+hw_px="$(check_green_tga "$work/hw.tga")"
+if grep -q "chimera gl:" "$work/hw.err" && grep -q "boxedwine opengl-hw:" "$work/hw.err" && \
+   printf '%s' "$hw_px" | grep -q "^OK "; then
+	gl_line="$(grep "boxedwine opengl-hw:" "$work/hw.err" | head -1)"
+	report "renderer:opengl-hw" PASS "GPU bridge drew bright green 320x240 frame ($hw_px; $gl_line)"
+else
+	report "renderer:opengl-hw" FAIL "px=[$hw_px] err=[$(grep -E 'chimera gl|boxedwine' "$work/hw.err" | tr '\n' '; ')]"
+fi
+
+CHIMERA_NO_GPU=1 "$crun" --gpu --project "$proj_hw" "$pkg" --files "$work" \
+	--frames 10 --record "$work/rec_fb.txt" --screenshot "8=$work/fb.tga" \
+	>"$work/fb.out" 2>"$work/fb.err" || true
+fb_px="$(check_green_tga "$work/fb.tga")"
+if grep -q "falling back to software OpenGL (OSMesa)" "$work/fb.err" && \
+   printf '%s' "$fb_px" | grep -q "^OK "; then
+	report "renderer:hw-fallback" PASS "CHIMERA_NO_GPU=1 fell back cleanly to OSMesa and drew bright green frame ($fb_px)"
+else
+	report "renderer:hw-fallback" FAIL "px=[$fb_px] err=[$(grep -E 'chimera gl|boxedwine' "$work/fb.err" | tr '\n' '; ')]"
+fi
+
 echo
 echo "$ok ok, $failed failed, $skipped skipped"
 [ "$failed" -eq 0 ]
