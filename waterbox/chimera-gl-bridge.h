@@ -19,5 +19,6 @@ bool chimeraBridgeGlInstall(uint64_t fn);
 bool chimeraBridgeGlIsReady();
 KOpenGLPtr chimeraBridgeGlCreate();
 void chimeraBridgeGlIterateFormats(std::function<void(const GLPixelFormatPtr& format)> callback);
+bool chimeraBridgeGlExtensionAllowed(const char* ext, bool (*isProcAvailable)(const char*));
 
 #endif

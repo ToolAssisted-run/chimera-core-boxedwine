@@ -123,16 +123,47 @@ print(f"OK {w}x{h} green={green}" if green >= (w * h) // 2 else f"BAD {w}x{h} gr
 PY
 }
 
+mkdir -p "$work/hw_save"
 "$crun" --gpu --project "$proj_hw" "$pkg" --files "$work" \
 	--frames 10 --record "$work/rec_hw.txt" --screenshot "8=$work/hw.tga" \
+	--export-savedata "$work/hw_save" \
 	>"$work/hw.out" 2>"$work/hw.err" || true
 hw_px="$(check_green_tga "$work/hw.tga")"
+hw_ext_ok="$(python3 - "$work/hw_save/overlay.zip" <<'PY'
+import os, struct, sys, zipfile
+p = sys.argv[1]
+if not os.path.exists(p):
+    print("MISSING_OVERLAY")
+    sys.exit(0)
+z = zipfile.ZipFile(p)
+rec = z.read("tmp/gldraw.bin")
+ext_str = z.read("tmp/glext.txt").decode("ascii", "replace")
+exts = set(ext_str.split())
+errs = []
+if len(rec) < 17:
+    errs.append(f"short gldraw.bin ({len(rec)})")
+else:
+    p_act, p_buf, p_fbo, p_blit, p_shd = rec[12:17]
+    if p_act != 1: errs.append(f"glActiveTextureARB={p_act}")
+    if p_buf != 1: errs.append(f"glBindBufferARB={p_buf}")
+    if p_fbo != 1: errs.append(f"glGenFramebuffersEXT={p_fbo}")
+    if p_blit != 1: errs.append(f"glBlitFramebufferEXT={p_blit}")
+    if p_shd != 0: errs.append(f"glCreateShaderObjectARB={p_shd}")
+for bad in ("GL_ARB_shader_objects", "GL_ARB_geometry_shader4", "GL_NV_fence", "GL_ATI_fragment_shader", "GL_EXT_depth_bounds_test"):
+    if bad in exts:
+        errs.append(f"unbacked {bad} advertised")
+for good in ("GL_ARB_multitexture", "GL_ARB_vertex_buffer_object", "GL_EXT_framebuffer_object"):
+    if good not in exts:
+        errs.append(f"missing {good}")
+print("OK" if not errs else "; ".join(errs))
+PY
+)"
 if grep -q "chimera gl:" "$work/hw.err" && grep -q "boxedwine opengl-hw:" "$work/hw.err" && \
-   printf '%s' "$hw_px" | grep -q "^OK "; then
+   printf '%s' "$hw_px" | grep -q "^OK " && [ "$hw_ext_ok" = "OK" ]; then
 	gl_line="$(grep "boxedwine opengl-hw:" "$work/hw.err" | head -1)"
-	report "renderer:opengl-hw" PASS "GPU bridge drew bright green 320x240 frame ($hw_px; $gl_line)"
+	report "renderer:opengl-hw" PASS "GPU bridge drew bright green 320x240 frame, ARB/EXT aliases resolved, unbacked exts filtered ($hw_px; $gl_line)"
 else
-	report "renderer:opengl-hw" FAIL "px=[$hw_px] err=[$(grep -E 'chimera gl|boxedwine' "$work/hw.err" | tr '\n' '; ')]"
+	report "renderer:opengl-hw" FAIL "px=[$hw_px] ext=[$hw_ext_ok] err=[$(grep -E 'chimera gl|boxedwine' "$work/hw.err" | tr '\n' '; ')]"
 fi
 
 CHIMERA_NO_GPU=1 "$crun" --gpu --project "$proj_hw" "$pkg" --files "$work" \

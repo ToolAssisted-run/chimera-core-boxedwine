@@ -51,8 +51,32 @@ index 7750c302..81548ee0 100644
  };
  
  #include <string.h>
+diff --git a/source/emulation/cpu/common/cpu.cpp b/source/emulation/cpu/common/cpu.cpp
+index e6e06c8d..bf94a3a9 100644
+--- a/source/emulation/cpu/common/cpu.cpp
++++ b/source/emulation/cpu/common/cpu.cpp
+@@ -1608,11 +1608,19 @@ bool CPU::runNextSingleOp() {
+         o.next = &lastOp;
+         o.pfn = NormalCPU::getFunctionForOp(op);
+         o.pfn(this, &o);
++        if (this->thread->terminating) {
++            this->nextOp = nullptr;
++            return false;
++        }
+         if (this->debugTrapActive && this->finishDebugInstruction()) {
+             return false;
+         }
+     } catch (...) {
+         // motorhead 3dfx will trigger this when pressing enter to start a new game
++        if (this->thread->terminating) {
++            this->nextOp = nullptr;
++            return false;
++        }
+         this->nextOp = getNextOp();
+         return false;
+     }
 diff --git a/source/emulation/cpu/normal/normalCPU.cpp b/source/emulation/cpu/normal/normalCPU.cpp
-index dfeff778..c1def1fe 100644
+index dfeff778..2deabc46 100644
 --- a/source/emulation/cpu/normal/normalCPU.cpp
 +++ b/source/emulation/cpu/normal/normalCPU.cpp
 @@ -1,23 +1,23 @@
@@ -191,7 +215,7 @@ index dfeff778..c1def1fe 100644
      NEXT();
  }
  
-@@ -310,124 +310,124 @@ void OPCALL normal_sldt_reg(CPU* cpu, DecodedOp* op) {
+@@ -310,126 +310,126 @@ void OPCALL normal_sldt_reg(CPU* cpu, DecodedOp* op) {
  void OPCALL normal_sldt_e16(CPU* cpu, DecodedOp* op) {
      START_OP(cpu, op);
      cpu->memory->writew(eaa(cpu, op), 0);
@@ -407,9 +431,12 @@ index dfeff778..c1def1fe 100644
 +}
 +
  DecodedOp* NormalCPU::getOp(U32 startIp, U32 jumpTargetFlags) {
-     if (!this->thread->process) // exit was called, don't need to pre-cache the next block
+-    if (!this->thread->process) // exit was called, don't need to pre-cache the next block
++    if (!this->thread->process || !this->memory || !this->memory->getData()) // exit was called, don't need to pre-cache the next block
          return nullptr;
-@@ -481,15 +481,15 @@ DecodedOp* NormalCPU::getOp(U32 startIp, U32 jumpTargetFlags) {
+ 
+     DecodedOp* op = nullptr;
+@@ -481,16 +481,21 @@ DecodedOp* NormalCPU::getOp(U32 startIp, U32 jumpTargetFlags) {
              break;
          }
      }
@@ -432,9 +459,15 @@ index dfeff778..c1def1fe 100644
 +}
 +
  void NormalCPU::run() {
++    if (thread->terminating || !thread->process || !memory || !memory->getData()) {
++        nextOp = nullptr;
++        yield = true;
++        return;
++    }
  #if defined(BOXEDWINE_JIT) && !defined(BOXEDWINE_MULTI_THREADED) && !defined(BOXEDWINE_WASM_JIT)
      // Native JIT blocks can chain without returning through this dispatcher.
-@@ -555,11 +555,21 @@ void NormalCPU::run() {
+     // Periodically return so runThreadSlice can enforce its host-time limit.
+@@ -555,11 +560,21 @@ void NormalCPU::run() {
      normalDispatch(this, nextOp);
  #else
  #ifdef BOXEDWINE_JIT
@@ -456,7 +489,7 @@ index dfeff778..c1def1fe 100644
  #endif
      if (nextOp->runCount <= JIT_RUN_COUNT) {
          firstOp(this, nextOp);
-@@ -569,6 +579,13 @@ void NormalCPU::run() {
+@@ -569,6 +584,13 @@ void NormalCPU::run() {
  #endif
          nextOp->pfn(this, nextOp);
      }
@@ -1049,6 +1082,23 @@ index 58efe8cf..31eb94ab 100644
  }
  
  KInotifyObject::~KInotifyObject() {
+diff --git a/source/kernel/kmemory.cpp b/source/kernel/kmemory.cpp
+index 15f84db1..58fecc37 100644
+--- a/source/kernel/kmemory.cpp
++++ b/source/kernel/kmemory.cpp
+@@ -1616,10 +1616,12 @@ U32 KMemory::getPageFlags(U32 page) {
+ }
+ 
+ DecodedOp** KMemory::getDecodedOpLocation(U32 address) {
++    if (!data) return nullptr;
+     return data->opCache.getLocation(address);
+ }
+ 
+ DecodedOp* KMemory::getDecodedOp(U32 address) {
++    if (!data) return nullptr;
+     return data->opCache.get(address);
+ }
+ 
 diff --git a/source/kernel/kprocess.cpp b/source/kernel/kprocess.cpp
 index 7bf11016..6244972f 100644
 --- a/source/kernel/kprocess.cpp
@@ -1136,7 +1186,7 @@ index 7bf11016..6244972f 100644
          }
      }
 diff --git a/source/kernel/kscheduler.cpp b/source/kernel/kscheduler.cpp
-index 931e2f53..da653421 100644
+index 931e2f53..c5863c95 100644
 --- a/source/kernel/kscheduler.cpp
 +++ b/source/kernel/kscheduler.cpp
 @@ -155,7 +155,9 @@ static U64 schedulerMicroCounter() {
@@ -1150,7 +1200,20 @@ index 931e2f53..da653421 100644
      return (U64)(emscripten_get_now() * 1000.0);
  #else
      return (U64)std::chrono::duration_cast<std::chrono::microseconds>(
-@@ -378,4 +380,89 @@ void waitForProcessToFinish(const KProcessPtr& process, KThread* thread) {
+@@ -181,7 +183,11 @@ static void finishThreadTurn(KThread* thread) {
+     // Deletion is deferred until the guest has unwound out of its syscall.
+     if (thread->terminating) {
+         KProcessPtr process = thread->process;
+-        process->deleteThread(thread);
++        if (process) {
++            process->deleteThread(thread);
++        } else {
++            thread->scheduledThreadNode.remove();
++        }
+     } else if (thread->ptraceStopped) {
+         thread->scheduledThreadNode.remove();
+     } else if (!thread->waitingCond) {
+@@ -378,4 +384,104 @@ void waitForProcessToFinish(const KProcessPtr& process, KThread* thread) {
          runThreadSlice(thread);
      }
  }
@@ -1186,6 +1249,17 @@ index 931e2f53..da653421 100644
 +        }
 +        KListNode<KThread*>* node = scheduledThreads.front();
 +        KThread* currentThread = (KThread*)node->data;
++        if (currentThread->terminating) {
++            ChangeThread c(currentThread);
++            finishThreadTurn(currentThread);
++            runTimers();
++            continue;
++        }
++        if (!currentThread->process || !currentThread->memory || !currentThread->memory->getData()) {
++            currentThread->scheduledThreadNode.remove();
++            runTimers();
++            continue;
++        }
 +        KNativeSystem::scheduledNewThread(currentThread);
 +        sysCallTime = 0;
 +        ChangeThread c(currentThread);
@@ -1194,9 +1268,13 @@ index 931e2f53..da653421 100644
 +        currentThread->cpu->blockInstructionCount = 0;
 +        currentThread->cpu->yield = false;
 +        currentThread->cpu->nextOp = currentThread->cpu->getNextOp();
-+        if (!currentThread->ptraceStopped) {
++        if (!currentThread->ptraceStopped && currentThread->cpu->nextOp) {
 +            try {
 +                while (!currentThread->cpu->yield &&
++                       !currentThread->terminating &&
++                       currentThread->process &&
++                       currentThread->memory &&
++                       currentThread->memory->getData() &&
 +                       currentThread->cpu->blockInstructionCount < instructionsPerQuantum) {
 +                    currentThread->cpu->run();
 +                }
@@ -1268,7 +1346,7 @@ index 62000795..a87f0ab7 100644
      SYS_LOG(SYSCALL_SYSTEM, cpu, " result=%d\n", count);
      return count;
 diff --git a/source/opengl/glcommon.cpp b/source/opengl/glcommon.cpp
-index cfd50314..5f2f04e0 100644
+index cfd50314..bdb321a8 100644
 --- a/source/opengl/glcommon.cpp
 +++ b/source/opengl/glcommon.cpp
 @@ -1,23 +1,23 @@
@@ -1315,7 +1393,16 @@ index cfd50314..5f2f04e0 100644
  #ifdef BOXEDWINE_OPENGL
  #include GLH
  #ifdef __EMSCRIPTEN__
-@@ -35,24 +35,24 @@
+@@ -29,30 +29,33 @@
+ #endif
+ #include "knativesystem.h"
+ #include "glcommon.h"
++#ifdef BOXEDWINE_OPENGL_CHIMERA
++extern bool chimeraBridgeGlExtensionAllowed(const char* ext, bool (*isProcAvailable)(const char*));
++#endif
+ #if defined(__EMSCRIPTEN__) && defined(BOXEDWINE_MULTI_THREADED)
+ #include <SDL3/SDL.h>
+ #include <emscripten/html5_webgl.h>
  #include <emscripten/threading.h>
  #include "../../platform/sdl/sdlcallback.h"
  #endif
@@ -1358,7 +1445,7 @@ index cfd50314..5f2f04e0 100644
  static BString glExt;
  
  #ifdef __EMSCRIPTEN__
-@@ -584,20 +584,20 @@ bool glcommon_testOpenGLProcAddressAvailable(const char* name) {
+@@ -584,20 +587,20 @@ bool glcommon_testOpenGLProcAddressAvailable(const char* name) {
  #endif
  
  float fARG(CPU* cpu, U32 arg) {
@@ -1393,7 +1480,7 @@ index cfd50314..5f2f04e0 100644
      // Shader-language capabilities have no entry points in the generated list.
      // Wine needs integer mix for SM4 / D3D10 (e.g. 3DMark Vantage). Only expose
      // it when it is present in the host's extension string.
-@@ -611,18 +611,18 @@ static const char* extentions[] = {
+@@ -611,18 +614,18 @@ static const char* extentions[] = {
      // desktop clients that require the extension (e.g. Cities in Motion).
      "GL_SGIS_generate_mipmap",
  #endif
@@ -1424,7 +1511,7 @@ index cfd50314..5f2f04e0 100644
  void glcommon_glGetString(CPU* cpu);
  void glcommon_glGetStringi(CPU* cpu) { 
      GLenum pname = ARG1;
-@@ -630,20 +630,20 @@ void glcommon_glGetStringi(CPU* cpu) {
+@@ -630,20 +633,20 @@ void glcommon_glGetStringi(CPU* cpu) {
          GLuint index = ARG2;
          if (!cpu->thread->process->glStringsiExtensions) {
              glcommon_glGetString(cpu);
@@ -1459,7 +1546,7 @@ index cfd50314..5f2f04e0 100644
  void glcommon_glViewport(CPU* cpu) {
      GLint x = ARG1;
      GLint y = ARG2;
-@@ -696,62 +696,62 @@ void glcommon_glDepthMask(CPU* cpu) {
+@@ -696,62 +699,62 @@ void glcommon_glDepthMask(CPU* cpu) {
  }
  
  static GLfloat* feedbackBuffer;
@@ -1578,7 +1665,7 @@ index cfd50314..5f2f04e0 100644
  #ifdef DISABLE_GL_EXTENSIONS
      process->numberOfExtensions = 1;
      return "GL_EXT_texture3D";
-@@ -789,30 +789,30 @@ static const char* getFilteredExtensionString(KProcess* process) {
+@@ -789,30 +792,30 @@ static const char* getFilteredExtensionString(KProcess* process) {
      U32& extensionCount = extensionCounts[extensionIndex];
  #else
      static char* ext;
@@ -1631,7 +1718,7 @@ index cfd50314..5f2f04e0 100644
              }
              for (U32 i = 0; i < hardwareExt.size(); i++) {
  #if defined(__EMSCRIPTEN__)
-@@ -836,68 +836,68 @@ static const char* getFilteredExtensionString(KProcess* process) {
+@@ -836,68 +839,73 @@ static const char* getFilteredExtensionString(KProcess* process) {
                  if (std::find(supportedExt.begin(), supportedExt.end(), hardwareExt[i]) == supportedExt.end()) {
                      continue;
                  }
@@ -1657,6 +1744,11 @@ index cfd50314..5f2f04e0 100644
 -        if (ext[0])
 -            strcat(ext, " ");
 -        strcat(ext, sampleVariablesExt);
++#ifdef BOXEDWINE_OPENGL_CHIMERA
++                if (KSystem::openglLib == "chimera" && !chimeraBridgeGlExtensionAllowed(hardwareExt[i].c_str(), isOpenGLProcAddressAvailable)) {
++                    continue;
++                }
++#endif
 +
 +                if (!glExt.length() || strstr(glExt.c_str(), hardwareExt[i].c_str())) {
 +                    if (ext[0] != 0)
@@ -1756,7 +1848,7 @@ index cfd50314..5f2f04e0 100644
  void glcommon_glDisableClientState(CPU* cpu) {
      GLenum cap = ARG1;
      GL_FUNC(pglDisableClientState)(cap);
-@@ -966,47 +966,47 @@ void glcommon_glEnableClientState(CPU* cpu) {
+@@ -966,47 +974,47 @@ void glcommon_glEnableClientState(CPU* cpu) {
          cpu->thread->glVertextPointer.enabled = true;
      }
  }
@@ -1841,7 +1933,7 @@ index cfd50314..5f2f04e0 100644
      GL_FUNC(pglDrawElements)(mode, count, type, p);
  }
  
-@@ -1022,11 +1022,11 @@ void glcommon_glPopClientAttrib(CPU* cpu) {
+@@ -1022,11 +1030,11 @@ void glcommon_glPopClientAttrib(CPU* cpu) {
  }
  
  void printOpenGLInfo() {
@@ -1858,7 +1950,7 @@ index cfd50314..5f2f04e0 100644
  // GLAPI const GLubyte* APIENTRY glGetString( GLenum name ) {
  void glcommon_glGetString(CPU* cpu) {
      U32 name = ARG1;
-@@ -1062,229 +1062,229 @@ void glcommon_glGetString(CPU* cpu) {
+@@ -1062,229 +1070,229 @@ void glcommon_glGetString(CPU* cpu) {
          result = getFilteredExtensionString(process);
          GL_LOG("glGetString GLenum name=GL_EXTENSIONS ret=%s", result);
      }
@@ -2310,7 +2402,7 @@ index cfd50314..5f2f04e0 100644
      GLenum format = ARG7;
      GLenum type = ARG8;
      const GLvoid* pixels = PIXEL_UNPACK_BUFFER() ? (GLvoid*)pARG9 : marshalPixels(cpu, target == GL_TEXTURE_3D ? 3 : 2, width, height, 1, format, type, ARG9, xoffset, yoffset, level);
-@@ -1347,42 +1347,42 @@ void glcommon_glTexSubImage2D(CPU* cpu) {
+@@ -1347,42 +1355,42 @@ void glcommon_glTexSubImage2D(CPU* cpu) {
      }
  #endif
  }
@@ -2386,7 +2478,7 @@ index cfd50314..5f2f04e0 100644
      MarshalReadWritePackedPixels pixels(cpu, 2, width, height, 1, format, type, ARG7);
      GLvoid* ptr = pixels.getPtr();
      GLint x = ARG1;
-@@ -1413,1054 +1413,1054 @@ void glcommon_glReadPixels(CPU* cpu) {
+@@ -1413,1054 +1421,1054 @@ void glcommon_glReadPixels(CPU* cpu) {
          boxedwine_read_pixels_blit_end((int)(uintptr_t)ptr);
      }
  #endif
@@ -4489,7 +4581,7 @@ index cfd50314..5f2f04e0 100644
  Int99Callback* int99Callback;
  U32 int99CallbackSize;
  void gl_init_egl_callbacks(Int99Callback* gl_callback);
-@@ -2475,13 +2475,13 @@ void gl_init(BString allowExtensions) {
+@@ -2475,13 +2483,13 @@ void gl_init(BString allowExtensions) {
      int99Callback=gl_callback;
      int99CallbackSize=GL_FUNC_COUNT;
      glExt = allowExtensions;
@@ -4510,7 +4602,7 @@ index cfd50314..5f2f04e0 100644
  #undef GL_FUNCTION_CUSTOM
  #define GL_FUNCTION_CUSTOM(func, RET, PARAMS) gl_callback[func] = glcommon_gl##func;
  
-@@ -2495,44 +2495,44 @@ void gl_init(BString allowExtensions) {
+@@ -2495,44 +2503,44 @@ void gl_init(BString allowExtensions) {
  #include "glfunctions.h"      
  
      gl_callback[kXCreateContext] = gl_common_XCreateContext;
@@ -4587,7 +4679,7 @@ index cfd50314..5f2f04e0 100644
  #endif
  
  #if defined(BOXEDWINE_OPENGL) && defined(__EMSCRIPTEN__)
-@@ -2621,7 +2621,7 @@ static bool useThreadWebGLCanvas() {
+@@ -2621,7 +2629,7 @@ static bool useThreadWebGLCanvas() {
  }
  #endif
  
@@ -4596,7 +4688,7 @@ index cfd50314..5f2f04e0 100644
  static bool isThreadWebGLControlCallback(U32 index) {
      switch (index) {
      case kXCreateContext:
-@@ -2715,7 +2715,7 @@ static bool glCanRunOnCurrentThread(U32 index) {
+@@ -2715,7 +2723,7 @@ static bool glCanRunOnCurrentThread(U32 index) {
  #endif
  
  static void callOpenGLWithCurrentContext(CPU* cpu, U32 index) {
@@ -4605,7 +4697,7 @@ index cfd50314..5f2f04e0 100644
  #ifdef BOXEDWINE_MULTI_THREADED
      if (isMainthread()) {
  #endif
-@@ -2762,10 +2762,10 @@ void callOpenGL(CPU* cpu, U32 index) {
+@@ -2762,10 +2770,10 @@ void callOpenGL(CPU* cpu, U32 index) {
              glCallCounters.record(GLCallCounters::mainThreadDispatches);
  #endif
              sdlDispatch([cpu, index]() -> U32 {

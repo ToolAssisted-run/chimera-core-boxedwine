@@ -5,6 +5,7 @@
 
 #ifdef BOXEDWINE_OPENGL_CHIMERA
 #include "chimera-gl-bridge.h"
+#include "chimera-gl-compat.h"
 #include <SDL3/SDL_opengl.h>
 #include "../extern/boxedwine/source/opengl/glcommon.h"
 #include "../extern/boxedwine/source/x11/x11.h"
@@ -759,20 +760,35 @@ static void bridge_int99_glFlush(CPU* cpu) {
 	if (real_glFlush) real_glFlush();
 }
 
+static void* chimeraBridgeLookup(const char* name) {
+	if (!name) return nullptr;
+	if (void* p = chimera_gl_lookup(name)) return p;
+	// Fall back to exact core-equivalent entry points for ARB/EXT/NV aliases
+	// that miniBox's un-suffixed GL bridge table does not list separately.
+	const ChimeraGlAlias* begin = kChimeraGlAliases;
+	const ChimeraGlAlias* end = begin + (sizeof(kChimeraGlAliases) / sizeof(kChimeraGlAliases[0]));
+	const ChimeraGlAlias* it = std::lower_bound(begin, end, name,
+		[](const ChimeraGlAlias& a, const char* key) { return std::strcmp(a.alias, key) < 0; });
+	if (it != end && std::strcmp(it->alias, name) == 0) {
+		return chimera_gl_lookup(it->core);
+	}
+	return nullptr;
+}
+
 static void initChimeraBridgeOpenGL() {
 	g_loggedGlInfo = false;
 
 #undef GL_FUNCTION
-#define GL_FUNCTION(func, RET, PARAMS, ARGS, PRE, POST, LOG) pgl##func = (gl##func##_func)chimera_gl_lookup("gl" #func);
+#define GL_FUNCTION(func, RET, PARAMS, ARGS, PRE, POST, LOG) pgl##func = (gl##func##_func)chimeraBridgeLookup("gl" #func);
 
 #undef GL_FUNCTION_FMT
-#define GL_FUNCTION_FMT(func, RET, PARAMS, ARGS, PRE, POST, LOG) pgl##func = (gl##func##_func)chimera_gl_lookup("gl" #func);
+#define GL_FUNCTION_FMT(func, RET, PARAMS, ARGS, PRE, POST, LOG) pgl##func = (gl##func##_func)chimeraBridgeLookup("gl" #func);
 
 #undef GL_FUNCTION_CUSTOM
-#define GL_FUNCTION_CUSTOM(func, RET, PARAMS) pgl##func = (gl##func##_func)chimera_gl_lookup("gl" #func);
+#define GL_FUNCTION_CUSTOM(func, RET, PARAMS) pgl##func = (gl##func##_func)chimeraBridgeLookup("gl" #func);
 
 #undef GL_EXT_FUNCTION
-#define GL_EXT_FUNCTION(func, RET, PARAMS) ext_gl##func = (gl##func##_func)chimera_gl_lookup("gl" #func);
+#define GL_EXT_FUNCTION(func, RET, PARAMS) ext_gl##func = (gl##func##_func)chimeraBridgeLookup("gl" #func);
 
 #include "../extern/boxedwine/source/opengl/glfunctions.h"
 
@@ -865,6 +881,18 @@ KOpenGLPtr chimeraBridgeGlCreate() {
 	auto inst = std::make_shared<ChimeraBridgeGL>();
 	g_bridgeGlInstance = inst;
 	return inst;
+}
+
+bool chimeraBridgeGlExtensionAllowed(const char* ext, bool (*isProcAvailable)(const char*)) {
+	if (!ext || !isProcAvailable) return true;
+	const ChimeraGlExtRequirement* begin = kChimeraGlExtRequirements;
+	const ChimeraGlExtRequirement* end = begin + (sizeof(kChimeraGlExtRequirements) / sizeof(kChimeraGlExtRequirements[0]));
+	const ChimeraGlExtRequirement* it = std::lower_bound(begin, end, ext,
+		[](const ChimeraGlExtRequirement& a, const char* key) { return std::strcmp(a.extension, key) < 0; });
+	if (it != end && std::strcmp(it->extension, ext) == 0) {
+		return it->requiredProc && it->requiredProc[0] != '\0' && isProcAvailable(it->requiredProc);
+	}
+	return true;
 }
 
 #endif

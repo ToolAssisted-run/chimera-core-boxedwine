@@ -549,6 +549,24 @@ else
 	report "gl:osmesa-draw" FAIL "rr=$([ "$w_gld1" = "$w_gld2" ] && echo yes || echo no) check=[$gld_check]"
 fi
 
+# 17. Multi-thread exit_group teardown (issue #900): sibling thread must not crash on null KMemoryData
+python3 "$gen" --exit-group-probe "$work/eg.elf"
+d_eg="$work/exit_group"
+mkdir -p "$d_eg"
+cp "$work/eg.elf" "$d_eg/eg.elf"
+printf '{"game":["eg.elf"]}' > "$d_eg/slots"
+printf '{"resolution":"320x240","renderer":"gdi","cpu":"interpreter"}' > "$d_eg/settings"
+n_eg_i="$(run_nat "$d_eg" --frames 10)"
+w_eg_i="$(run_wbx "$d_eg" --frames 10)"
+printf '{"resolution":"320x240","renderer":"gdi","cpu":"jit"}' > "$d_eg/settings"
+n_eg_j="$(run_nat "$d_eg" --frames 10)"
+w_eg_j="$(run_wbx "$d_eg" --frames 10)"
+if [ -n "$w_eg_i" ] && [ "$n_eg_i" = "$w_eg_i" ] && [ -n "$w_eg_j" ] && [ "$n_eg_j" = "$w_eg_j" ]; then
+	report "proc:exit-group-mt" PASS "multi-thread exit_group exited cleanly under interpreter and jit (native == sandbox)"
+else
+	report "proc:exit-group-mt" FAIL "interp_eq=$([ "$n_eg_i" = "$w_eg_i" ] && echo yes || echo no) jit_eq=$([ "$n_eg_j" = "$w_eg_j" ] && echo yes || echo no)"
+fi
+
 echo
 echo "$ok ok, $failed failed, $skipped skipped"
 [ "$failed" -eq 0 ]

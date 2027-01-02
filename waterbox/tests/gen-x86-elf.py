@@ -881,30 +881,49 @@ def build_gl_draw_probe() -> bytes:
     GL_CLEAR_COLOR = 1
     GL_CLEAR = 2
     GL_GET_INTEGERV = 32
+    GL_GET_STRING = 39
     GL_X_CREATE_CONTEXT = 338
     GL_X_MAKE_CURRENT = 339
     GL_X_CHOOSE_VISUAL = 2897
     GL_X_SWAP_BUFFERS = 2920
+    K_GL_PROC_AVAILABLE = 3139
     GL_COLOR_BUFFER_BIT = 0x4000
+    GL_EXTENSIONS = 0x1F03
     GL_FRAMEBUFFER_BINDING = 0x8CA6
 
     data_off = 0x0400
     data_va = VADDR + data_off
     data = bytearray(0x0400)
-    s_out = data_va
-    out_name = b"/tmp/gldraw.bin\x00"
-    data[0:len(out_name)] = out_name
-    v_dpy = data_va + 0x040
-    v_root = data_va + 0x044
-    v_win = data_va + 0x048
-    v_vis = data_va + 0x04C
-    v_ctx = data_va + 0x050
-    v_attrs = data_va + 0x060  # [GLX_RGBA=4, GLX_DOUBLEBUFFER=5, 0]
-    struct.pack_into("<III", data, 0x060, 4, 5, 0)
-    v_res = data_va + 0x080    # [0]=magic "GLOK", [4]=fbo_binding (init 0xdeadbeef), [8]=ctx
-    struct.pack_into("<III", data, 0x080, 0x4B4F4C47, 0xDEADBEEF, 0)
-    v_ts = data_va + 0x090
-    struct.pack_into("<II", data, 0x090, 0, 16_000_000)
+    pos = 0
+
+    def add_str(b: bytes) -> int:
+        nonlocal pos
+        addr = data_va + pos
+        data[pos:pos + len(b) + 1] = b + b"\x00"
+        pos += len(b) + 1
+        return addr
+
+    s_out = add_str(b"/tmp/gldraw.bin")
+    s_ext_out = add_str(b"/tmp/glext.txt")
+    s_p0 = add_str(b"glActiveTextureARB")
+    s_p1 = add_str(b"glBindBufferARB")
+    s_p2 = add_str(b"glGenFramebuffersEXT")
+    s_p3 = add_str(b"glBlitFramebufferEXT")
+    s_p4 = add_str(b"glCreateShaderObjectARB")
+
+    v_dpy = data_va + 0x140
+    v_root = data_va + 0x144
+    v_win = data_va + 0x148
+    v_vis = data_va + 0x14C
+    v_ctx = data_va + 0x150
+    v_ext_ptr = data_va + 0x154
+    v_attrs = data_va + 0x160  # [GLX_RGBA=4, GLX_DOUBLEBUFFER=5, 0]
+    struct.pack_into("<III", data, 0x160, 4, 5, 0)
+    # [0]=magic "GLOK", [4]=fbo_binding (init 0xdeadbeef), [8]=ctx, [12..16]=5 proc avail bytes
+    v_res = data_va + 0x180
+    struct.pack_into("<III", data, 0x180, 0x4B4F4C47, 0xDEADBEEF, 0)
+    v_ts = data_va + 0x1A0
+    struct.pack_into("<II", data, 0x1A0, 0, 16_000_000)
 
     def f32(val: float) -> int:
         return struct.unpack("<I", struct.pack("<f", val))[0]
@@ -967,7 +986,13 @@ def build_gl_draw_probe() -> bytes:
     push_imm(v_res + 4); push_imm(GL_FRAMEBUFFER_BINDING)
     gl_call(GL_GET_INTEGERV, 2)
 
-    # Write 12 bytes to /tmp/gldraw.bin
+    # Probe ARB/EXT proc availability (issue #900)
+    for idx, s_va in enumerate((s_p0, s_p1, s_p2, s_p3, s_p4)):
+        push_imm(s_va)
+        gl_call(K_GL_PROC_AVAILABLE, 1)
+        a.emit(b"\xA2" + struct.pack("<I", v_res + 12 + idx))
+
+    # Write 20 bytes to /tmp/gldraw.bin
     a.mov_r32_imm32(0, 5)
     a.mov_r32_imm32(3, s_out)
     a.mov_r32_imm32(1, 0x241)
@@ -976,10 +1001,39 @@ def build_gl_draw_probe() -> bytes:
     a.emit(b"\x89\xC3")
     a.mov_r32_imm32(0, 4)
     a.mov_r32_imm32(1, v_res)
-    a.mov_r32_imm32(2, 12)
+    a.mov_r32_imm32(2, 20)
     a.int80()
     a.mov_r32_imm32(0, 6)
     a.int80()
+
+    # glGetString(GL_EXTENSIONS) -> dump filtered extension string to /tmp/glext.txt
+    push_imm(GL_EXTENSIONS)
+    gl_call(GL_GET_STRING, 1)
+    a.mov_m32_r32(v_ext_ptr, 0)
+    a.emit(b"\x85\xC0")  # test eax, eax
+    a.jcc(0x84, "skip_ext")
+    # edx = strlen(eax)
+    a.emit(b"\x31\xD2")  # xor edx, edx
+    a.label("ext_len")
+    a.emit(b"\x80\x3C\x10\x00")  # cmp byte [eax+edx], 0
+    a.jcc(0x84, "ext_len_done")
+    a.emit(b"\x42")  # inc edx
+    a.jmp("ext_len")
+    a.label("ext_len_done")
+    a.emit(b"\x52")  # push edx (len)
+    a.mov_r32_imm32(0, 5)
+    a.mov_r32_imm32(3, s_ext_out)
+    a.mov_r32_imm32(1, 0x241)
+    a.mov_r32_imm32(2, 0o644)
+    a.int80()
+    a.emit(b"\x89\xC3")  # mov ebx, eax (fd)
+    a.emit(b"\x5A")      # pop edx (len)
+    a.mov_r32_m32(1, v_ext_ptr)  # mov ecx, [v_ext_ptr]
+    a.mov_r32_imm32(0, 4)        # write(fd, ext_ptr, len)
+    a.int80()
+    a.mov_r32_imm32(0, 6)        # close(fd)
+    a.int80()
+    a.label("skip_ext")
 
     # Draw loop: clear to (0.2, 0.8, 0.4, 1.0) -> RGB=(51, 204, 102) and swap
     a.label("draw_loop")
@@ -996,7 +1050,67 @@ def build_gl_draw_probe() -> bytes:
     a.mov_r32_imm32(1, 0)
     a.int80()
     a.jmp("draw_loop")
-    return pack_elf32(a.finalize(), bytes(data), data_off, 0x0800)
+    return pack_elf32(a.finalize(), bytes(data), data_off, 0x0900)
+
+
+def build_exit_group_probe() -> bytes:
+    """Spawns a sibling thread via Linux clone(CLONE_THREAD|CLONE_VM|CLONE_FS|
+    CLONE_FILES|CLONE_SIGHAND|CLONE_SETTLS|CLONE_PARENT_SETTID|
+    CLONE_CHILD_CLEARTID|CLONE_SYSVSEM = 0x3D0F00) that stays runnable while
+    the main thread calls exit_group(0), verifying multi-thread teardown does
+    not dereference null KMemoryData on the sibling thread's next scheduler
+    turn (issue #900)."""
+    data_off = 0x0400
+    data_va = VADDR + data_off
+    data = bytearray(0x1000)
+    v_tls = data_va + 0x020       # 16 zero bytes (struct user_desc)
+    v_tid = data_va + 0x040       # ptid / ctid slot
+    v_child_ran = data_va + 0x048 # set by sibling thread before yielding
+    child_stack_off = 0x0F00
+    child_stack_top = data_va + child_stack_off
+
+    a = Asm32(VADDR + 0x80)
+    # clone(flags=0x3D0F00, child_stack=child_stack_top, ptid=v_tid, tls=v_tls, ctid=v_tid)
+    a.mov_r32_imm32(0, 120)
+    a.mov_r32_imm32(3, 0x003D0F00)
+    a.mov_r32_imm32(1, child_stack_top)
+    a.mov_r32_imm32(2, v_tid)
+    a.mov_r32_imm32(6, v_tls)
+    a.mov_r32_imm32(7, v_tid)
+    a.int80()
+
+    # Parent: yield until sibling thread has executed and yielded back onto scheduledThreads
+    a.label("wait_child")
+    a.mov_r32_m32(0, v_child_ran)
+    a.emit(b"\x85\xC0")  # test eax, eax
+    a.jcc(0x85, "do_exit_group")
+    a.mov_r32_imm32(0, 158)  # sched_yield
+    a.int80()
+    a.jmp("wait_child")
+
+    a.label("do_exit_group")
+    # Set EFLAGS.TF (0x100) right before exit_group(0) so int 0x80 executes via
+    # CPU::runNextSingleOp() with debugTrapActive=true (exact path of issue #900
+    # after Wine SEH / debugger trap).
+    a.mov_r32_imm32(0, 252)  # exit_group(0)
+    a.mov_r32_imm32(3, 0)
+    a.emit(b"\x9C")                                  # pushfd
+    a.emit(b"\x81\x0C\x24" + struct.pack("<I", 0x100))  # or dword [esp], 0x100 (TF)
+    a.emit(b"\x9D")                                  # popfd
+    a.int80()
+
+    # Child thread (entry loaded by BoxedWine from [child_stack_top + 8]):
+    # mark itself active and keep yielding so it stays on scheduledThreads
+    a.label("child_spin")
+    a.emit(b"\xFF\x05" + struct.pack("<I", v_child_ran))  # inc dword [v_child_ran]
+    a.mov_r32_imm32(0, 158)  # sched_yield
+    a.int80()
+    a.jmp("child_spin")
+
+    code = a.finalize()
+    child_entry_va = a.base_va + a.labels["child_spin"]
+    struct.pack_into("<I", data, child_stack_off + 8, child_entry_va)
+    return pack_elf32(code, bytes(data), data_off, 0x1500)
 
 
 if __name__ == "__main__":
@@ -1009,6 +1123,9 @@ if __name__ == "__main__":
     elif len(sys.argv) == 3 and sys.argv[1] == "--gl-draw-probe":
         out_path = sys.argv[2]
         blob = build_gl_draw_probe()
+    elif len(sys.argv) == 3 and sys.argv[1] == "--exit-group-probe":
+        out_path = sys.argv[2]
+        blob = build_exit_group_probe()
     elif len(sys.argv) == 3 and sys.argv[1] == "--cpu-burn":
         out_path = sys.argv[2]
         blob = build_cpu_burn()
@@ -1022,6 +1139,6 @@ if __name__ == "__main__":
         out_path = sys.argv[1]
         blob = build_elf()
     else:
-        sys.exit("usage: gen-x86-elf.py [--wine-probe|--gl-probe|--gl-draw-probe|--cpu-burn|--unlink-probe|--x11-input-probe] <out.elf>")
+        sys.exit("usage: gen-x86-elf.py [--wine-probe|--gl-probe|--gl-draw-probe|--exit-group-probe|--cpu-burn|--unlink-probe|--x11-input-probe] <out.elf>")
     with open(out_path, "wb") as f:
         f.write(blob)
